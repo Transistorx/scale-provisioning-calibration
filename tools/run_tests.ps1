@@ -86,6 +86,7 @@ try {
     if ($Filter -notmatch '^(\*|\[|")') { $Filter = '"' + $Filter + '"' }
     $sentMenu = $false
     $sentSel = $false
+    $lastEnter = Get-Date
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
         if ($readTask.Wait(200)) {
@@ -99,6 +100,12 @@ try {
             $stream.Write([byte[]](10), 0, 1)
             $stream.Flush()
             $sentMenu = $true
+            $lastEnter = Get-Date
+        }
+        if ($sentMenu -and -not $sentSel -and $text -notmatch "Here's the test menu" -and ((Get-Date) - $lastEnter).TotalSeconds -ge 3) {
+            $stream.Write([byte[]](10), 0, 1)
+            $stream.Flush()
+            $lastEnter = Get-Date
         }
         if ($sentMenu -and -not $sentSel -and $text -match "Enter test for running") {
             $b = [Text.Encoding]::ASCII.GetBytes($Filter) + [byte[]](10)

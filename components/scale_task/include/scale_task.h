@@ -47,12 +47,6 @@ esp_err_t scale_task_read_raw_mean(int n, uint32_t timeout_ms, double *mean, dou
 void scale_task_calibration_lock(bool on);
 
 /*
- * Live calibration. Only stable while the lock is held or when called from the scale task;
- * otherwise apply_cal may replace it concurrently.
- */
-const cal_t *scale_task_cal(void);
-
-/*
  * Saves via cal_store_save and installs on success, then clears the scale filters. The caller
  * task needs at least 4096 bytes of free stack (current headroom, measured at the call) (cal_store_save uses up to 2.8 KB plus NVS);
  * otherwise ESP_ERR_NO_MEM is returned and nothing is saved. The HTTP server task must be
@@ -86,16 +80,6 @@ esp_err_t scale_task_apply_cal_if_seq(const cal_t *c, uint32_t expected_seq);
  * Same caller stack requirement as apply_cal.
  */
 esp_err_t scale_task_restore_previous(void);
-
-/*
- * Installs c as the live calibration under the state mutex and clears the scale filters,
- * WITHOUT saving it. Returns ESP_ERR_INVALID_STATE before the task is started,
- * ESP_ERR_INVALID_ARG for NULL and ESP_ERR_TIMEOUT when the state mutex cannot be taken.
- */
-esp_err_t scale_task_install_cal(const cal_t *c);
-
-/* Current zero reference in raw counts, unlocked cache. Prefer scale_task_zero_state. */
-int32_t scale_task_zero_raw(void);
 
 /*
  * Reads the zero reference under the state mutex. Returns true only when the scale is zeroed

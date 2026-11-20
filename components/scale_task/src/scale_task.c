@@ -231,11 +231,6 @@ void scale_task_calibration_lock(bool on)
     xSemaphoreGive(s_hx_mutex);
 }
 
-const cal_t *scale_task_cal(void)
-{
-    return &s_cal;
-}
-
 static bool caller_stack_ok(const char *who)
 {
     size_t free_b = (size_t)((uintptr_t)__builtin_frame_address(0) - (uintptr_t)xTaskGetStackStart(NULL));
@@ -365,29 +360,6 @@ esp_err_t scale_task_restore_previous(void)
     xSemaphoreGive(s_state_mutex);
     ESP_LOGI(TAG, "previous calibration restored, seq=%u", (unsigned)s_cal.seq);
     return ESP_OK;
-}
-
-esp_err_t scale_task_install_cal(const cal_t *c)
-{
-    if (!c) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!s_started) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-    memcpy(&s_cal, c, sizeof(s_cal));
-    scale_core_reset_filters(&s_core);
-    xSemaphoreGive(s_state_mutex);
-    ESP_LOGI(TAG, "calibration installed without saving, seq=%u", (unsigned)s_cal.seq);
-    return ESP_OK;
-}
-
-int32_t scale_task_zero_raw(void)
-{
-    return s_zero_cache;
 }
 
 bool scale_task_zero_state(int32_t *zero_raw)
