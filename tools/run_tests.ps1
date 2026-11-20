@@ -18,9 +18,11 @@ if (-not (Test-Path $qemu)) { Write-Host "qemu not found: $qemu"; exit 2 }
 if (-not $NoBuild) {
     Push-Location $app
     try {
+        $ErrorActionPreference = "Continue"
         idf.py reconfigure
-        if ($LASTEXITCODE -ne 0) { Write-Host "CONFIGURE FAILED"; exit 1 }
+        if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = "Stop"; Write-Host "CONFIGURE FAILED"; exit 1 }
         idf.py build
+        $ErrorActionPreference = "Stop"
         if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED"; exit 1 }
     } finally { Pop-Location }
 }
@@ -28,7 +30,9 @@ if (-not $NoBuild) {
 $flash = Join-Path $buildDir "qemu_flash.bin"
 Push-Location $buildDir
 try {
+    $ErrorActionPreference = "Continue"
     python -m esptool --chip=esp32 merge-bin "--output=$flash" --pad-to-size=4MB "@flash_args"
+    $ErrorActionPreference = "Stop"
     if ($LASTEXITCODE -ne 0) { Write-Host "FLASH IMAGE FAILED"; exit 1 }
 } finally { Pop-Location }
 
