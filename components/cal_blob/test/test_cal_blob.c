@@ -544,8 +544,6 @@ TEST_CASE("test_encode_and_decode_agree_on_invalid_floats", "[cal_blob]")
     TEST_ASSERT_EQUAL_UINT32(0, cal_blob_encode(&c, g_buf, sizeof(g_buf)));
 }
 
-static cal_t g_tc, g_tl;
-
 typedef struct {
     kv_t inner;
     const char *fail_key;
@@ -578,18 +576,20 @@ static kv_t fault_open(fault_kv_t *f, const char *key, int rc)
 
 TEST_CASE("test_both_slots_absent_is_empty_not_error", "[cal_blob]")
 {
+    cal_t tl;
     reset_store();
     TEST_ASSERT_TRUE(cal_store_both_absent(&g_kv));
-    TEST_ASSERT_EQUAL(CAL_SRC_DEFAULT, cal_store_load(&g_kv, &g_tl));
+    TEST_ASSERT_EQUAL(CAL_SRC_DEFAULT, cal_store_load(&g_kv, &tl));
 }
 
 TEST_CASE("test_read_error_on_a_slot_is_not_empty", "[cal_blob]")
 {
+    cal_t tl;
     fault_kv_t f;
     reset_store();
     kv_t k = fault_open(&f, "cal_a", -3);
     TEST_ASSERT_FALSE(cal_store_both_absent(&k));
-    TEST_ASSERT_EQUAL(CAL_SRC_DEFAULT, cal_store_load(&k, &g_tl));
+    TEST_ASSERT_EQUAL(CAL_SRC_DEFAULT, cal_store_load(&k, &tl));
     k = fault_open(&f, "cal_b", -3);
     TEST_ASSERT_FALSE(cal_store_both_absent(&k));
 }
@@ -605,21 +605,23 @@ TEST_CASE("test_present_corrupt_slot_is_not_empty", "[cal_blob]")
 
 TEST_CASE("test_saved_calibration_is_not_empty", "[cal_blob]")
 {
+    cal_t tc;
     reset_store();
-    full_cal(&g_tc, 0.0f, 0);
-    TEST_ASSERT_EQUAL(0, cal_store_save(&g_kv, &g_tc));
+    full_cal(&tc, 0.0f, 0);
+    TEST_ASSERT_EQUAL(0, cal_store_save(&g_kv, &tc));
     TEST_ASSERT_FALSE(cal_store_both_absent(&g_kv));
 }
 
 TEST_CASE("test_valid_slot_loads_when_other_slot_read_errors", "[cal_blob]")
 {
+    cal_t tc; cal_t tl;
     fault_kv_t f;
     reset_store();
-    full_cal(&g_tc, 0.0f, 0);
-    TEST_ASSERT_EQUAL(0, cal_store_save(&g_kv, &g_tc));
+    full_cal(&tc, 0.0f, 0);
+    TEST_ASSERT_EQUAL(0, cal_store_save(&g_kv, &tc));
     kv_t k = fault_open(&f, "cal_b", -3);
-    TEST_ASSERT_EQUAL(CAL_SRC_SLOT_A, cal_store_load(&k, &g_tl));
+    TEST_ASSERT_EQUAL(CAL_SRC_SLOT_A, cal_store_load(&k, &tl));
     TEST_ASSERT_FALSE(cal_store_both_absent(&k));
     k = fault_open(&f, "cal_ptr", -3);
-    TEST_ASSERT_EQUAL(CAL_SRC_SLOT_A, cal_store_load(&k, &g_tl));
+    TEST_ASSERT_EQUAL(CAL_SRC_SLOT_A, cal_store_load(&k, &tl));
 }
