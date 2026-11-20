@@ -1,0 +1,6 @@
+build/
+test_app/build/
+sdkconfig
+sdkconfig.old
+secrets.cmake
+sdkconfig.secrets
