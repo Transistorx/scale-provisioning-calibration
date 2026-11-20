@@ -12,9 +12,10 @@ foreach(_dir IN LISTS _component_dirs)
     endif()
 endforeach()
 file(GLOB _main_srcs "${_root}/main/test/*.c")
-list(APPEND _test_srcs ${_main_srcs})
+list(APPEND _test_srcs ${_main_srcs}
+     "${_root}/main/boot_policy.c" "${_root}/main/learned_stats.c" "${_root}/main/button_hold.c")
 
 idf_component_register(SRCS "test_main.c" ${_test_srcs}
-                       INCLUDE_DIRS "."
+                       INCLUDE_DIRS "." "${_root}/main"
                        PRIV_REQUIRES unity ${_test_reqs}
                        WHOLE_ARCHIVE)

@@ -45,6 +45,7 @@ static SemaphoreHandle_t s_tare_mutex;
 static volatile bool s_locked;
 static volatile uint32_t s_last_sample_ms;
 static bool s_started;
+static volatile bool s_cal_loaded;
 static volatile float s_sps;
 static volatile bool s_reset_pending;
 static volatile int32_t s_last_raw;
@@ -172,7 +173,7 @@ static esp_err_t do_tare(bool automatic)
         result = ESP_ERR_TIMEOUT;
         goto out;
     }
-    if (automatic && s_core.zeroed) {
+    if (automatic && (s_core.zeroed || s_locked)) {
         xSemaphoreGive(s_state_mutex);
         result = ESP_ERR_INVALID_STATE;
         goto out;
@@ -236,6 +237,17 @@ const cal_t *scale_task_cal(void)
     return &s_cal;
 }
 
+static bool caller_stack_ok(const char *who)
+{
+    size_t free_b = (size_t)((uintptr_t)__builtin_frame_address(0) - (uintptr_t)xTaskGetStackStart(NULL));
+    if (free_b < APPLY_CAL_MIN_STACK) {
+        ESP_LOGE(TAG, "%s: caller stack headroom %u below %u bytes", who, (unsigned)free_b,
+                 (unsigned)APPLY_CAL_MIN_STACK);
+        return false;
+    }
+    return true;
+}
+
 esp_err_t scale_task_apply_cal(const cal_t *c)
 {
     if (!c) {
@@ -244,8 +256,7 @@ esp_err_t scale_task_apply_cal(const cal_t *c)
     if (!s_started) {
         return ESP_ERR_INVALID_STATE;
     }
-    if ((size_t)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t) < APPLY_CAL_MIN_STACK) {
-        ESP_LOGE(TAG, "apply_cal: caller stack headroom below %u bytes", (unsigned)APPLY_CAL_MIN_STACK);
+    if (!caller_stack_ok("apply_cal")) {
         return ESP_ERR_NO_MEM;
     }
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
@@ -262,6 +273,98 @@ esp_err_t scale_task_apply_cal(const cal_t *c)
     scale_core_reset_filters(&s_core);
     xSemaphoreGive(s_state_mutex);
     ESP_LOGI(TAG, "calibration applied, seq=%u", (unsigned)s_cal.seq);
+    return ESP_OK;
+}
+
+esp_err_t scale_task_cal_copy(cal_t *out)
+{
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_started || !s_cal_loaded) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    memcpy(out, &s_cal, sizeof(*out));
+    xSemaphoreGive(s_state_mutex);
+    return ESP_OK;
+}
+
+esp_err_t scale_task_persist_live(void)
+{
+    if (!s_started || !s_cal_loaded) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!caller_stack_ok("persist_live")) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    int rc = cal_store_save(&s_kv, &s_cal);
+    uint32_t seq = s_cal.seq;
+    xSemaphoreGive(s_state_mutex);
+    if (rc < 0) {
+        ESP_LOGE(TAG, "persist_live: cal_store_save failed: %d", rc);
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "live calibration persisted, seq=%u", (unsigned)seq);
+    return ESP_OK;
+}
+
+esp_err_t scale_task_apply_cal_if_seq(const cal_t *c, uint32_t expected_seq)
+{
+    if (!c) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_started || !s_cal_loaded) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!caller_stack_ok("apply_cal_if_seq")) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_cal.seq != expected_seq) {
+        xSemaphoreGive(s_state_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    memcpy(&s_stage, c, sizeof(s_stage));
+    int rc = cal_store_save(&s_kv, &s_stage);
+    if (rc < 0) {
+        xSemaphoreGive(s_state_mutex);
+        ESP_LOGE(TAG, "cal_store_save failed: %d", rc);
+        return ESP_FAIL;
+    }
+    memcpy(&s_cal, &s_stage, sizeof(s_cal));
+    scale_core_reset_filters(&s_core);
+    xSemaphoreGive(s_state_mutex);
+    ESP_LOGI(TAG, "calibration applied, seq=%u", (unsigned)s_cal.seq);
+    return ESP_OK;
+}
+
+esp_err_t scale_task_restore_previous(void)
+{
+    if (!s_started || !s_cal_loaded) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!caller_stack_ok("restore_previous")) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (!cal_store_restore_previous(&s_kv, &s_stage)) {
+        xSemaphoreGive(s_state_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    memcpy(&s_cal, &s_stage, sizeof(s_cal));
+    scale_core_reset_filters(&s_core);
+    xSemaphoreGive(s_state_mutex);
+    ESP_LOGI(TAG, "previous calibration restored, seq=%u", (unsigned)s_cal.seq);
     return ESP_OK;
 }
 
@@ -286,6 +389,21 @@ esp_err_t scale_task_install_cal(const cal_t *c)
 int32_t scale_task_zero_raw(void)
 {
     return s_zero_cache;
+}
+
+bool scale_task_zero_state(int32_t *zero_raw)
+{
+    if (!s_started || !zero_raw) {
+        return false;
+    }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
+        return false;
+    }
+    bool zeroed = s_core.zeroed;
+    *zero_raw = scale_core_zero_raw(&s_core);
+    xSemaphoreGive(s_state_mutex);
+    return zeroed;
+}
 }
 
 bool scale_task_latest(scale_reading_t *r, uint32_t *age_ms)
@@ -407,6 +525,7 @@ static void scale_task_main(void *arg)
         ESP_LOGW(TAG, "waiting for state mutex before calibration load");
     }
     cal_src_t src = cal_store_load(&s_kv, &s_cal);
+    s_cal_loaded = true;
     xSemaphoreGive(s_state_mutex);
     ESP_LOGI(TAG, "calibration loaded from source %d, seq=%u, points=%d", (int)src, (unsigned)s_cal.seq,
              (int)s_cal.npoints);

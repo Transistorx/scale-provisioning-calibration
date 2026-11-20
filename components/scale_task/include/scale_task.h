@@ -54,7 +54,7 @@ const cal_t *scale_task_cal(void);
 
 /*
  * Saves via cal_store_save and installs on success, then clears the scale filters. The caller
- * task needs at least 4096 bytes of free stack (cal_store_save uses up to 2.8 KB plus NVS);
+ * task needs at least 4096 bytes of free stack (current headroom, measured at the call) (cal_store_save uses up to 2.8 KB plus NVS);
  * otherwise ESP_ERR_NO_MEM is returned and nothing is saved. The HTTP server task must be
  * created with stack_size >= 8192. Returns ESP_FAIL when the save fails and nothing is
  * installed.
@@ -62,12 +62,44 @@ const cal_t *scale_task_cal(void);
 esp_err_t scale_task_apply_cal(const cal_t *c);
 
 /*
+/*
+ * Copies the live calibration under the state mutex (bounded wait). Returns
+ * ESP_ERR_INVALID_STATE until the scale task has loaded its calibration, ESP_ERR_TIMEOUT when
+ * the mutex is busy; *out is untouched on any error.
+ */
+esp_err_t scale_task_cal_copy(cal_t *out);
+
+/*
+ * Saves the live calibration as it is, atomically with respect to apply_cal, without
+ * installing anything or resetting filters. Same caller stack requirement as apply_cal.
+ */
+esp_err_t scale_task_persist_live(void);
+
+/*
+ * Like apply_cal, but inside the state mutex it first checks that the live calibration still
+ * has seq == expected_seq and returns ESP_ERR_INVALID_STATE (nothing saved) when it does not.
+ */
+esp_err_t scale_task_apply_cal_if_seq(const cal_t *c, uint32_t expected_seq);
+
+/*
+ * Restores the previous stored calibration, installs it and clears the filters as one operation
+ * under the state mutex. Returns ESP_ERR_NOT_FOUND when there is no previous calibration.
+ * Same caller stack requirement as apply_cal.
+ */
+esp_err_t scale_task_restore_previous(void);
+
+/*
  * Installs c as the live calibration under the state mutex and clears the scale filters,
- * WITHOUT saving it. Use only for a calibration that is already persisted (for example
- * after cal_store_restore_previous). Returns ESP_ERR_INVALID_STATE before the task is started,
+ * WITHOUT saving it. Returns ESP_ERR_INVALID_STATE before the task is started,
  * ESP_ERR_INVALID_ARG for NULL and ESP_ERR_TIMEOUT when the state mutex cannot be taken.
  */
 esp_err_t scale_task_install_cal(const cal_t *c);
 
-/* Current zero reference in raw counts. Raw counts minus this value are the net counts. */
+/* Current zero reference in raw counts, unlocked cache. Prefer scale_task_zero_state. */
 int32_t scale_task_zero_raw(void);
+
+/*
+ * Reads the zero reference under the state mutex. Returns true only when the scale is zeroed
+ * (an accepted tare or a validated stored zero); false when not zeroed or on timeout.
+ */
+bool scale_task_zero_state(int32_t *zero_raw);
