@@ -152,6 +152,7 @@ void app_main(void)
     bool prev_timeout = take_prov_timeout_flag(&kv);
 
     import_legacy_if_needed(&kv);
+    kv_nvs_close(&kv);
 
     e = scale_task_start();
     if (e != ESP_OK) {
@@ -187,10 +188,12 @@ void app_main(void)
         e = provisioning_run(ap_ssid, PROV_TIMEOUT_MS);
         ESP_LOGE(TAG, "provisioning_run returned unexpectedly: %s, restarting", esp_err_to_name(e));
         const unsigned char one = 1;
-        int wrc = kv.write(kv.ctx, PROV_TIMEOUT_KEY, &one, 1);
+        kv_t tkv = kv_nvs_open(APP_NS);
+        int wrc = tkv.write(tkv.ctx, PROV_TIMEOUT_KEY, &one, 1);
         if (wrc != 0) {
             ESP_LOGW(TAG, "could not write prov_timeout marker: %d", wrc);
         }
+        kv_nvs_close(&tkv);
         vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
         esp_restart();
     }

@@ -1,9 +1,9 @@
 #include <stddef.h>
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
 #include "nvs.h"
 #include "kv_nvs.h"
 
-#define KV_NVS_MAX_HANDLES 4
 #define KV_ERR_NOT_FOUND -1
 #define KV_ERR_TOO_SMALL -2
 #define KV_ERR_IO -3
@@ -16,6 +16,7 @@ typedef struct {
 
 static const char *TAG = "kv_nvs";
 static kv_nvs_slot_t s_slots[KV_NVS_MAX_HANDLES];
+static portMUX_TYPE s_table_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static int nvs_read(void *ctx, const char *key, void *buf, size_t *len)
 {
@@ -89,12 +90,15 @@ kv_t kv_nvs_open(const char *ns)
         return dead;
     }
     kv_nvs_slot_t *slot = NULL;
+    portENTER_CRITICAL(&s_table_lock);
     for (int i = 0; i < KV_NVS_MAX_HANDLES; i++) {
         if (!s_slots[i].used) {
             slot = &s_slots[i];
+            slot->used = true;
             break;
         }
     }
+    portEXIT_CRITICAL(&s_table_lock);
     if (!slot) {
         ESP_LOGE(TAG, "no free handle slot");
         return dead;
@@ -102,9 +106,11 @@ kv_t kv_nvs_open(const char *ns)
     esp_err_t e = nvs_open(ns, NVS_READWRITE, &slot->h);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nvs_open(%s) failed: %s", ns, esp_err_to_name(e));
+        portENTER_CRITICAL(&s_table_lock);
+        slot->used = false;
+        portEXIT_CRITICAL(&s_table_lock);
         return dead;
     }
-    slot->used = true;
     kv_t kv = {.read = nvs_read, .write = nvs_write, .ctx = slot};
     return kv;
 }
@@ -117,7 +123,9 @@ void kv_nvs_close(kv_t *kv)
     kv_nvs_slot_t *s = kv->ctx;
     if (s->used) {
         nvs_close(s->h);
+        portENTER_CRITICAL(&s_table_lock);
         s->used = false;
+        portEXIT_CRITICAL(&s_table_lock);
     }
     kv->ctx = NULL;
     kv->read = dead_read;

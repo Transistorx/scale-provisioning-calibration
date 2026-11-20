@@ -118,3 +118,71 @@ TEST_CASE("kv_nvs persists across reopen", "[kv_nvs]")
     TEST_ASSERT_EQUAL_UINT8_ARRAY(in, out, 3);
     kv_nvs_close(&k2);
 }
+
+TEST_CASE("kv_nvs eight handles open and the ninth fails cleanly", "[kv_nvs]")
+{
+    close_open();
+    nvs_ready();
+    TEST_ASSERT_EQUAL(8, KV_NVS_MAX_HANDLES);
+    kv_t h[KV_NVS_MAX_HANDLES];
+    for (int i = 0; i < KV_NVS_MAX_HANDLES; i++) {
+        h[i] = kv_nvs_open("recy_test");
+        TEST_ASSERT_NOT_NULL(h[i].ctx);
+    }
+    kv_t extra = kv_nvs_open("recy_test");
+    TEST_ASSERT_NULL(extra.ctx);
+    uint8_t b[2] = {1, 2};
+    size_t len = sizeof(b);
+    TEST_ASSERT_TRUE(extra.write(extra.ctx, "x", b, sizeof(b)) < 0);
+    TEST_ASSERT_TRUE(extra.read(extra.ctx, "x", b, &len) < 0);
+    TEST_ASSERT_EQUAL(0, h[3].write(h[3].ctx, "nine", b, sizeof(b)));
+    kv_nvs_close(&extra);
+    kv_nvs_close(&h[2]);
+    kv_t again = kv_nvs_open("recy_test");
+    TEST_ASSERT_NOT_NULL(again.ctx);
+    len = sizeof(b);
+    TEST_ASSERT_EQUAL(0, again.read(again.ctx, "nine", b, &len));
+    kv_t still_full = kv_nvs_open("recy_test");
+    TEST_ASSERT_NULL(still_full.ctx);
+    kv_nvs_close(&again);
+    for (int i = 0; i < KV_NVS_MAX_HANDLES; i++) {
+        kv_nvs_close(&h[i]);
+    }
+    kv_t last = kv_nvs_open("recy_test");
+    TEST_ASSERT_NOT_NULL(last.ctx);
+    kv_nvs_close(&last);
+}
+
+TEST_CASE("kv_nvs failed nvs_open leaves the slot free", "[kv_nvs]")
+{
+    close_open();
+    nvs_ready();
+    kv_t h[KV_NVS_MAX_HANDLES - 1];
+    for (int i = 0; i < KV_NVS_MAX_HANDLES - 1; i++) {
+        h[i] = kv_nvs_open("recy_test");
+        TEST_ASSERT_NOT_NULL(h[i].ctx);
+    }
+    for (int i = 0; i < 3 * KV_NVS_MAX_HANDLES; i++) {
+        kv_t bad = kv_nvs_open("this_namespace_is_far_too_long");
+        TEST_ASSERT_NULL(bad.ctx);
+    }
+    kv_t ok = kv_nvs_open("recy_test");
+    TEST_ASSERT_NOT_NULL(ok.ctx);
+    kv_nvs_close(&ok);
+    for (int i = 0; i < KV_NVS_MAX_HANDLES - 1; i++) {
+        kv_nvs_close(&h[i]);
+    }
+}
+
+TEST_CASE("kv_nvs close frees a slot and is idempotent", "[kv_nvs]")
+{
+    close_open();
+    nvs_ready();
+    kv_t a = kv_nvs_open("recy_test");
+    TEST_ASSERT_NOT_NULL(a.ctx);
+    kv_nvs_close(&a);
+    TEST_ASSERT_NULL(a.ctx);
+    kv_nvs_close(&a);
+    TEST_ASSERT_TRUE(a.write(a.ctx, "k", "v", 1) < 0);
+    kv_nvs_close(NULL);
+}
