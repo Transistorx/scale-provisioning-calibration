@@ -267,7 +267,7 @@ static bool post_once(int *code_out, long *retry_out)
     if (!scale_task_latest(&r, &age)) {
         return false;
     }
-    bool valid = r.status == ST_OK && !r.null_weight && isfinite(r.kg) && r.kg >= 0.0f;
+    bool valid = net_reading_valid(&r);
     char body[180];
     int n = net_build_payload(body, sizeof(body), NET_DEVICE_ID, r.status, r.kg, valid);
     if (n < 0) {

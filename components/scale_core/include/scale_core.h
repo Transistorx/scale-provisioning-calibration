@@ -21,6 +21,7 @@ typedef struct {
     bool stable;
     float mean_net_counts;
     bool null_weight;
+    bool kg_valid;
 } scale_reading_t;
 
 typedef struct {
@@ -72,6 +73,10 @@ sensor_status_t scale_core_tare(scale_core_t *s, const cal_t *c, double mean_raw
 /*
  * Feed one raw sample. When reading.status is not ST_OK the caller sends a
  * null weight (reading.null_weight is true); reading.kg is still provided.
+ * reading.kg_valid is true when the sample computation produced a finite kg
+ * (independent of stability); it is false while the filters refill after a
+ * reset, tare, re-zero or sensor loss. The buzzer uses kg_valid; the server
+ * payload uses null_weight only.
  */
 scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, uint32_t now_ms);
 

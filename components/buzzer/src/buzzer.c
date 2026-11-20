@@ -1,6 +1,7 @@
 #include <math.h>
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "buzzer.h"
@@ -14,17 +15,6 @@ static void drive(bool on)
     gpio_set_level(BUZZER_GPIO, on ? 1 : 0);
 }
 
-static bool reading_usable(const scale_reading_t *r, uint32_t age_ms)
-{
-    if (age_ms > SENSOR_TIMEOUT_MS) {
-        return false;
-    }
-    if (r->status != ST_OK && r->status != ST_UNSTABLE) {
-        return false;
-    }
-    return !r->null_weight && isfinite(r->kg);
-}
-
 static void buzzer_task(void *arg)
 {
     (void)arg;
@@ -33,8 +23,14 @@ static void buzzer_task(void *arg)
         scale_reading_t r;
         uint32_t age = 0;
         bool have = scale_task_latest(&r, &age);
-        bool usable = have && reading_usable(&r, age);
-        bool on = buzzer_update(&st, usable ? r.kg : 0.0f, usable);
+        buzzer_input_t in = { .status = ST_SENSOR_ERROR, .kg = 0.0f, .kg_valid = false, .fresh = false };
+        if (have) {
+            in.status = r.status;
+            in.kg = r.kg;
+            in.kg_valid = r.kg_valid;
+            in.fresh = age <= SENSOR_TIMEOUT_MS;
+        }
+        bool on = buzzer_decide(&st, &in, (uint32_t)(esp_timer_get_time() / 1000));
         drive(on);
         vTaskDelay(pdMS_TO_TICKS(BUZZER_POLL_MS));
     }

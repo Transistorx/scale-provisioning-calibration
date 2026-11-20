@@ -2,6 +2,11 @@
 #include <stdio.h>
 #include "net_client.h"
 
+bool net_reading_valid(const scale_reading_t *r)
+{
+    return r && r->status == ST_OK && !r->null_weight && isfinite(r->kg) && r->kg >= 0.0f;
+}
+
 int net_build_payload(char *out, size_t cap, const char *device_id, sensor_status_t st, float kg, bool kg_valid)
 {
     if (!out || cap == 0 || !device_id) {

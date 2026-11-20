@@ -41,7 +41,6 @@ static QueueHandle_t s_queue;
 static SemaphoreHandle_t s_hx_mutex;
 static SemaphoreHandle_t s_state_mutex;
 static SemaphoreHandle_t s_tare_mutex;
-static SemaphoreHandle_t s_tare_mutex;
 static volatile bool s_locked;
 static volatile uint32_t s_last_sample_ms;
 static bool s_started;
@@ -67,7 +66,7 @@ static void publish(const scale_reading_t *r)
 
 static void publish_status(sensor_status_t st)
 {
-    scale_reading_t r = {.kg = 0.0f, .status = st, .stable = false, .mean_net_counts = 0.0f, .null_weight = true};
+    scale_reading_t r = {.kg = 0.0f, .status = st, .stable = false, .mean_net_counts = 0.0f, .null_weight = true, .kg_valid = false};
     publish(&r);
 }
 
@@ -420,6 +419,7 @@ bool scale_task_latest(scale_reading_t *r, uint32_t *age_ms)
         r->status = ST_SENSOR_ERROR;
         r->stable = false;
         r->null_weight = true;
+        r->kg_valid = false;
     }
     if (age_ms) {
         *age_ms = age;

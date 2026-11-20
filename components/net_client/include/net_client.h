@@ -11,6 +11,7 @@
 #define NET_MIN_VALID_EPOCH 1704067200
 #define NET_PAUSE_ACK_MS 15000u
 
+bool net_reading_valid(const scale_reading_t *r);
 int net_build_payload(char *out, size_t cap, const char *device_id, sensor_status_t st, float kg, bool kg_valid);
 uint32_t net_next_interval_ms(int http_code, long retry_after_s);
 bool net_pause_wait_done(bool acked, uint32_t elapsed_ms);

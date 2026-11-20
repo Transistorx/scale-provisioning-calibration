@@ -130,3 +130,17 @@ TEST_CASE("test_pause_wait_done_on_ack_or_bound", TAG)
     TEST_ASSERT_TRUE(net_pause_wait_done(false, NET_PAUSE_ACK_MS));
     TEST_ASSERT_TRUE(net_pause_wait_done(false, NET_PAUSE_ACK_MS + 1u));
 }
+
+TEST_CASE("test_payload_unstable_snapshot_with_computed_kg_is_sent_null", TAG)
+{
+    scale_reading_t r = { .kg = 8.5f, .status = ST_UNSTABLE, .stable = false, .mean_net_counts = 1.0f,
+                          .null_weight = true, .kg_valid = true };
+    TEST_ASSERT_FALSE(net_reading_valid(&r));
+    char b[180];
+    TEST_ASSERT_GREATER_THAN(0, net_build_payload(b, sizeof(b), "scale-01", r.status, r.kg, net_reading_valid(&r)));
+    TEST_ASSERT_EQUAL_STRING("{\"device_id\":\"scale-01\",\"sensor_status\":\"unstable\",\"weight_kg\":null}", b);
+    r.status = ST_OK;
+    r.null_weight = false;
+    TEST_ASSERT_TRUE(net_reading_valid(&r));
+    TEST_ASSERT_FALSE(net_reading_valid(NULL));
+}

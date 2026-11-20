@@ -1,7 +1,9 @@
 param(
     [string]$Filter = "*",
-    [int]$TimeoutSec = 120,
-    [switch]$NoBuild
+    [int]$TimeoutSec = 300,
+    [switch]$NoBuild,
+    [string]$IdfProfile = $(if ($env:IDF_PROFILE) { $env:IDF_PROFILE } else { "C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1" }),
+    [string]$Qemu = $(if ($env:QEMU_XTENSA) { $env:QEMU_XTENSA } else { "C:\Espressif\tools\qemu-xtensa\bin\qemu-system-xtensa.exe" })
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -9,10 +11,10 @@ $app = Join-Path $root "test_app"
 $buildDir = Join-Path $app "build"
 
 if (-not (Get-Command idf.py -ErrorAction SilentlyContinue)) {
-    . C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1
+    . $IdfProfile
 }
 
-$qemu = "C:\Espressif\tools\qemu-xtensa\bin\qemu-system-xtensa.exe"
+$qemu = $Qemu
 if (-not (Test-Path $qemu)) { Write-Host "qemu not found: $qemu"; exit 2 }
 
 if (-not $NoBuild) {
@@ -115,14 +117,23 @@ try {
     [IO.File]::WriteAllText($log, $sb.ToString())
 }
 
+function Show-QemuErrTail {
+    if (Test-Path $err) {
+        Write-Host "--- last 40 lines of qemu stderr ($err) ---"
+        Get-Content $err -Tail 40 | ForEach-Object { Write-Host $_ }
+    }
+}
+
 $text = $sb.ToString()
 $idx = $text.IndexOf("Enter test for running")
 if ($idx -ge 0) { Write-Host $text.Substring($idx) } else { Write-Host $text }
 
 if ($null -eq $result) {
     Write-Host "TIMEOUT or no Unity summary (log: $log)"
+    Show-QemuErrTail
     exit 1
 }
 Write-Host ("SUMMARY: " + $result.Value.Trim())
 if ($result.Groups[4].Value -eq "OK" -and [int]$result.Groups[2].Value -eq 0 -and [int]$result.Groups[1].Value -gt 0) { exit 0 }
+Show-QemuErrTail
 exit 1

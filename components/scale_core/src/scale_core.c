@@ -11,7 +11,7 @@
 #define STABLE_MS 1200u
 #define TARE_MAX_SD_KG 0.020f
 
-static scale_reading_t make_reading(float kg, sensor_status_t st, float mean_net)
+static scale_reading_t make_reading_v(float kg, sensor_status_t st, float mean_net, bool kg_valid)
 {
     scale_reading_t r;
     r.kg = kg;
@@ -19,7 +19,13 @@ static scale_reading_t make_reading(float kg, sensor_status_t st, float mean_net
     r.stable = (st == ST_OK);
     r.mean_net_counts = mean_net;
     r.null_weight = (st != ST_OK);
+    r.kg_valid = kg_valid;
     return r;
+}
+
+static scale_reading_t make_reading(float kg, sensor_status_t st, float mean_net)
+{
+    return make_reading_v(kg, st, mean_net, false);
 }
 
 static void reset_window(scale_core_t *s)
@@ -240,7 +246,7 @@ scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, ui
     if (kg < 0.0f) {
         status = ST_ZERO_ERROR;
     }
-    s->last = make_reading(kg, status, mean_counts);
+    s->last = make_reading_v(kg, status, mean_counts, true);
     return s->last;
 }
 

@@ -513,3 +513,53 @@ TEST_CASE("test_reset_filters_requires_fresh_window_and_keeps_zero", "[scale_cor
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.0f, o.kg);
     TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
 }
+
+TEST_CASE("test_kg_valid_false_until_filters_refill_after_reset", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    scale_reading_t o = feed_ms(&r, 2.0f, 4000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_TRUE(o.kg_valid);
+    scale_core_reset_filters(&r.s);
+    TEST_ASSERT_FALSE(scale_core_current(&r.s).kg_valid);
+    for (int i = 0; i < SCALE_MEDIAN_SIZE - 1; i++) {
+        o = feed_n(&r, 2.0f, 1);
+        TEST_ASSERT_FALSE(o.kg_valid);
+        TEST_ASSERT_EQUAL(ST_UNSTABLE, o.status);
+    }
+    o = feed_n(&r, 2.0f, 1);
+    TEST_ASSERT_TRUE(o.kg_valid);
+    TEST_ASSERT_EQUAL(ST_UNSTABLE, o.status);
+    TEST_ASSERT_TRUE(o.null_weight);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 2.0f, o.kg);
+}
+
+TEST_CASE("test_kg_valid_false_after_sensor_lost_and_tare", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    scale_reading_t o = feed_ms(&r, 2.0f, 4000);
+    TEST_ASSERT_TRUE(o.kg_valid);
+    scale_core_sensor_lost(&r.s);
+    TEST_ASSERT_FALSE(scale_core_current(&r.s).kg_valid);
+    TEST_ASSERT_EQUAL(ST_SENSOR_ERROR, scale_core_current(&r.s).status);
+    TEST_ASSERT_EQUAL(ST_OK, scale_core_tare(&r.s, &r.c, ZERO_RAW, 20.0, 0, false));
+    TEST_ASSERT_FALSE(scale_core_current(&r.s).kg_valid);
+}
+
+TEST_CASE("test_unstable_reading_carries_computed_kg_with_null_weight", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    scale_reading_t o = feed_ms(&r, 8.5f, 2000);
+    TEST_ASSERT_EQUAL(ST_UNSTABLE, o.status);
+    TEST_ASSERT_TRUE(o.null_weight);
+    TEST_ASSERT_FALSE(o.stable);
+    TEST_ASSERT_TRUE(o.kg_valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 8.5f, o.kg);
+    o = feed_ms(&r, 8.5f, 3000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_FALSE(o.null_weight);
+    TEST_ASSERT_TRUE(o.kg_valid);
+}
