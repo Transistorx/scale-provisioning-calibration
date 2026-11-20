@@ -130,6 +130,7 @@ cal_result_t cal_add_test(cal_t *c, float known_kg, cal_test_t t, bool confirm_o
     }
 
     cal_select_model(&w);
+    w.imported_unverified = 0;
     *c = w;
     return CAL_OK;
 }
