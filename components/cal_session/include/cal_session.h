@@ -3,10 +3,11 @@
 #include <stdbool.h>
 #include "cal_model.h"
 
-#define CALS_WINDOW 16
+#define CALS_WINDOW_MAX 96
+#define CALS_WINDOW_MS 1000
 #define CALS_MAX_SAMPLES 128
 
-typedef enum { CALS_SETTLING, CALS_MEASURING, CALS_DONE, CALS_FAIL_CREEP, CALS_FAIL_SENSOR, CALS_FAIL_SMALL } cal_session_state_t;
+typedef enum { CALS_SETTLING, CALS_MEASURING, CALS_DONE, CALS_FAIL_CREEP, CALS_FAIL_SENSOR, CALS_FAIL_SMALL, CALS_FAIL_NOISY } cal_session_state_t;
 
 typedef struct {
     float noise_counts;
@@ -24,11 +25,13 @@ typedef struct cal_session {
     uint32_t last_sample_ms;
     uint32_t measure_start_ms;
     uint32_t settle_ms;
-    float win[CALS_WINDOW];
+    float win_v[CALS_WINDOW_MAX];
+    uint32_t win_t[CALS_WINDOW_MAX];
     uint8_t win_n;
     uint8_t win_head;
     float samples[CALS_MAX_SAMPLES];
     uint16_t n_samples;
+    uint16_t samp_head;
     float mean;
     float sd;
     uint16_t n_kept;

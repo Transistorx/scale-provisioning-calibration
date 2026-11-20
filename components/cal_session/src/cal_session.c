@@ -3,7 +3,10 @@
 #include "cal_session.h"
 
 #define MIN_KEPT 8
-#define DRIFT_LIMIT_NOISE 1.5
+#define DRIFT_LIMIT_NOISE 2.0
+#define MEASURE_DRIFT_FACTOR 3.0
+#define HALF_MIN 4
+#define MIN_SPAN_MS 750u
 #define RESID_LIMIT_NOISE 1.5
 #define MAD_TO_SIGMA 1.4826
 #define REJECT_SIGMAS 3.0
@@ -79,28 +82,55 @@ static void measure_stats(cal_session_t *s)
     s->need = (float)(((double)s->sd / tgt) * ((double)s->sd / tgt));
 }
 
-static void finish_measure(cal_session_t *s)
+static double se_of(const cal_session_t *s)
 {
-    measure_stats(s);
-    s->state = (s->mean >= s->cfg.min_net_counts) ? CALS_DONE : CALS_FAIL_SMALL;
+    return s->n_kept > 0 ? (double)s->sd / sqrt((double)s->n_kept) : 1e30;
 }
 
-static bool window_stats(const cal_session_t *s, double *drift, double *resid_sd, double *mean)
+static void conclude(cal_session_t *s, bool timed_out)
 {
-    if (s->win_n < CALS_WINDOW) {
+    if (s->n_samples < MIN_KEPT) {
+        s->state = CALS_FAIL_SENSOR;
+        return;
+    }
+    measure_stats(s);
+    if (s->n_kept >= MIN_KEPT && se_of(s) <= (double)s->cfg.target_se_counts) {
+        s->state = (s->mean >= s->cfg.min_net_counts) ? CALS_DONE : CALS_FAIL_SMALL;
+    } else if (timed_out) {
+        s->state = CALS_FAIL_NOISY;
+    }
+}
+
+static bool window_stats(const cal_session_t *s, uint32_t now_ms, double *drift, double *resid_sd, double *mean)
+{
+    double x[CALS_WINDOW_MAX];
+    double y[CALS_WINDOW_MAX];
+    int n = 0;
+    uint32_t oldest_age = 0;
+    for (int i = 0; i < s->win_n; i++) {
+        uint32_t age = (uint32_t)(now_ms - s->win_t[i]);
+        if (age <= CALS_WINDOW_MS) {
+            x[n] = -(double)age / 1000.0;
+            y[n] = (double)s->win_v[i];
+            n++;
+            if (age > oldest_age) {
+                oldest_age = age;
+            }
+        }
+    }
+    if (n < MIN_KEPT || oldest_age < MIN_SPAN_MS) {
         return false;
     }
-    double y[CALS_WINDOW];
-    double ym = 0.0;
-    for (int i = 0; i < CALS_WINDOW; i++) {
-        y[i] = (double)s->win[(s->win_head + i) % CALS_WINDOW];
+    double xm = 0.0, ym = 0.0;
+    for (int i = 0; i < n; i++) {
+        xm += x[i];
         ym += y[i];
     }
-    ym /= CALS_WINDOW;
-    double xm = (CALS_WINDOW - 1) / 2.0;
+    xm /= n;
+    ym /= n;
     double sxx = 0.0, sxy = 0.0, syy = 0.0;
-    for (int i = 0; i < CALS_WINDOW; i++) {
-        double dx = i - xm;
+    for (int i = 0; i < n; i++) {
+        double dx = x[i] - xm;
         double dy = y[i] - ym;
         sxx += dx * dx;
         sxy += dx * dy;
@@ -111,9 +141,35 @@ static bool window_stats(const cal_session_t *s, double *drift, double *resid_sd
     if (ss_res < 0.0) {
         ss_res = 0.0;
     }
-    *drift = fabs(slope) * (CALS_WINDOW - 1);
-    *resid_sd = sqrt(ss_res / (CALS_WINDOW - 2));
+    *drift = fabs(slope);
+    *resid_sd = sqrt(ss_res / (n - 2));
     *mean = ym;
+    return true;
+}
+
+static bool robust_drift(const cal_session_t *s, uint32_t now_ms, double *drift)
+{
+    float old_v[CALS_WINDOW_MAX];
+    float new_v[CALS_WINDOW_MAX];
+    int no = 0, nn = 0;
+    uint32_t half = CALS_WINDOW_MS / 2;
+    for (int i = 0; i < s->win_n; i++) {
+        uint32_t age = (uint32_t)(now_ms - s->win_t[i]);
+        if (age > CALS_WINDOW_MS) {
+            continue;
+        }
+        if (age > half) {
+            old_v[no++] = s->win_v[i];
+        } else {
+            new_v[nn++] = s->win_v[i];
+        }
+    }
+    if (no < HALF_MIN || nn < HALF_MIN) {
+        return false;
+    }
+    sort_floats(old_v, no);
+    sort_floats(new_v, nn);
+    *drift = fabs((double)median_sorted(new_v, nn) - (double)median_sorted(old_v, no)) / 0.5;
     return true;
 }
 
@@ -131,11 +187,7 @@ static void check_time(cal_session_t *s, uint32_t now_ms)
             s->state = CALS_FAIL_CREEP;
         }
     } else if ((uint32_t)(now_ms - s->measure_start_ms) >= s->cfg.measure_timeout_ms) {
-        if (s->n_samples >= MIN_KEPT) {
-            finish_measure(s);
-        } else {
-            s->state = CALS_FAIL_SENSOR;
-        }
+        conclude(s, true);
     }
 }
 
@@ -160,15 +212,18 @@ cal_session_state_t cal_session_feed(cal_session_t *s, double net_counts, uint32
     s->last_sample_ms = now_ms;
     float v = (float)net_counts;
 
+    s->win_v[s->win_head] = v;
+    s->win_t[s->win_head] = now_ms;
+    s->win_head = (uint8_t)((s->win_head + 1) % CALS_WINDOW_MAX);
+    if (s->win_n < CALS_WINDOW_MAX) {
+        s->win_n++;
+    }
+    double drift, resid_sd, mean;
+    bool have = window_stats(s, now_ms, &drift, &resid_sd, &mean);
+    double nz = noise_floor(s);
+
     if (s->state == CALS_SETTLING) {
-        s->win[s->win_head] = v;
-        s->win_head = (uint8_t)((s->win_head + 1) % CALS_WINDOW);
-        if (s->win_n < CALS_WINDOW) {
-            s->win_n++;
-        }
-        double drift, resid_sd, mean;
-        double nz = noise_floor(s);
-        if (window_stats(s, &drift, &resid_sd, &mean) && drift < DRIFT_LIMIT_NOISE * nz && resid_sd < RESID_LIMIT_NOISE * nz) {
+        if (have && drift < DRIFT_LIMIT_NOISE * nz && resid_sd < RESID_LIMIT_NOISE * nz) {
             s->settle_ms = (uint32_t)(now_ms - s->start_ms);
             if (mean < (double)s->cfg.min_net_counts) {
                 s->state = CALS_FAIL_SMALL;
@@ -177,23 +232,34 @@ cal_session_state_t cal_session_feed(cal_session_t *s, double net_counts, uint32
             s->state = CALS_MEASURING;
             s->measure_start_ms = now_ms;
             s->n_samples = 0;
+            s->samp_head = 0;
+            s->n_kept = 0;
             return s->state;
         }
         check_time(s, now_ms);
         return s->state;
     }
 
-    s->samples[s->n_samples++] = v;
+    double rdrift;
+    if (robust_drift(s, now_ms, &rdrift) && rdrift > MEASURE_DRIFT_FACTOR * DRIFT_LIMIT_NOISE * nz) {
+        s->state = CALS_SETTLING;
+        s->n_samples = 0;
+        s->samp_head = 0;
+        s->n_kept = 0;
+        check_time(s, now_ms);
+        return s->state;
+    }
+
+    s->samples[s->samp_head] = v;
+    s->samp_head = (uint16_t)((s->samp_head + 1) % CALS_MAX_SAMPLES);
+    if (s->n_samples < CALS_MAX_SAMPLES) {
+        s->n_samples++;
+    }
     if (s->n_samples >= MIN_KEPT) {
-        measure_stats(s);
-        if (s->n_kept >= MIN_KEPT && (double)s->sd / sqrt((double)s->n_kept) <= (double)s->cfg.target_se_counts) {
-            finish_measure(s);
+        conclude(s, false);
+        if (s->state != CALS_MEASURING) {
             return s->state;
         }
-    }
-    if (s->n_samples >= CALS_MAX_SAMPLES) {
-        finish_measure(s);
-        return s->state;
     }
     check_time(s, now_ms);
     return s->state;
