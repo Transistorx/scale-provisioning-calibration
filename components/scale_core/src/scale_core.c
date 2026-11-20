@@ -252,6 +252,14 @@ void scale_core_sensor_lost(scale_core_t *s)
     s->last = make_reading(0.0f, ST_SENSOR_ERROR, 0.0f);
 }
 
+void scale_core_reset_filters(scale_core_t *s)
+{
+    s->armed = false;
+    s->armed_returned = false;
+    reset_filters(s);
+    s->last = make_reading(0.0f, s->zeroed ? ST_UNSTABLE : s->zero_status, 0.0f);
+}
+
 scale_reading_t scale_core_current(const scale_core_t *s)
 {
     return s->last;

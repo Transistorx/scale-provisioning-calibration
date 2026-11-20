@@ -490,3 +490,26 @@ TEST_CASE("test_headline_remove_and_replace_reads_same", "[scale_core]")
     TEST_ASSERT_FLOAT_WITHIN(0.005f, 1.020f, second);
     TEST_ASSERT_TRUE(fabsf(second - first) > 0.015f);
 }
+
+TEST_CASE("test_reset_filters_requires_fresh_window_and_keeps_zero", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    scale_reading_t o = feed_ms(&r, 2.0f, 4000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    scale_core_reset_filters(&r.s);
+    TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+    TEST_ASSERT_EQUAL(ST_UNSTABLE, scale_core_current(&r.s).status);
+    for (int i = 0; i < SCALE_MEDIAN_SIZE + SCALE_WINDOW_SIZE - 1; i++) {
+        o = feed_n(&r, 0.5f, 1);
+        TEST_ASSERT_NOT_EQUAL(ST_OK, o.status);
+        TEST_ASSERT_TRUE(o.null_weight);
+    }
+    uint32_t ms = ms_until_ok(&r, 0.5f, 5000);
+    TEST_ASSERT_TRUE(ms != NEVER);
+    TEST_ASSERT_TRUE(ms >= 100);
+    o = feed_ms(&r, 0.5f, 500);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.5f, o.kg);
+    TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+}

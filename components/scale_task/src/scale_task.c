@@ -15,9 +15,16 @@
 #define LOOP_READ_MAX_MS 500
 #define LOOP_READ_PERIODS 3
 #define HX_LOCK_WAIT_MS 150
+#define HX_BARRIER_SLICE_MS 500
 #define PAUSED_PERIOD_MS 100
 #define SPS_WINDOW_MS 1000
+#define SPS_MIN 5.0f
+#define SPS_MAX 100.0f
+#define SPS_RETRY_MS 30000u
 #define STATE_LOCK_MS 5000
+#define TARE_LOCK_MS (2 * TARE_TIMEOUT_MS + STATE_LOCK_MS)
+#define APPLY_CAL_MIN_STACK 4096u
+#define LOG_PERIOD_MS 1000u
 
 typedef struct {
     scale_reading_t r;
@@ -33,10 +40,15 @@ static scale_core_t s_core;
 static QueueHandle_t s_queue;
 static SemaphoreHandle_t s_hx_mutex;
 static SemaphoreHandle_t s_state_mutex;
+static SemaphoreHandle_t s_tare_mutex;
+static SemaphoreHandle_t s_tare_mutex;
 static volatile bool s_locked;
 static volatile uint32_t s_last_sample_ms;
 static bool s_started;
-static float s_sps;
+static volatile float s_sps;
+static volatile bool s_reset_pending;
+static volatile int32_t s_last_raw;
+static volatile int32_t s_zero_cache;
 
 static uint32_t now_ms(void)
 {
@@ -76,6 +88,40 @@ static int store_zero(int32_t z)
     return s_kv.write(s_kv.ctx, ZERO_KEY, b, sizeof(b));
 }
 
+static esp_err_t capture_locked(int n, int64_t deadline_us, double *mean, double *sd)
+{
+    double sum = 0.0;
+    double sq = 0.0;
+    int count = 0;
+    while (count < n) {
+        int64_t left_us = deadline_us - esp_timer_get_time();
+        if (left_us <= 0) {
+            return ESP_ERR_TIMEOUT;
+        }
+        int32_t raw;
+        esp_err_t e = hx711_read(&raw, (uint32_t)(left_us / 1000) + 1);
+        if (e == ESP_ERR_INVALID_RESPONSE) {
+            vTaskDelay(1);
+            continue;
+        }
+        if (e != ESP_OK) {
+            return e;
+        }
+        sum += (double)raw;
+        sq += (double)raw * (double)raw;
+        count++;
+        s_last_sample_ms = now_ms();
+    }
+    double m = sum / count;
+    double var = sq / count - m * m;
+    *mean = m;
+    *sd = sqrt(var > 0.0 ? var : 0.0);
+    if (!isfinite(*mean) || !isfinite(*sd)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
 esp_err_t scale_task_read_raw_mean(int n, uint32_t timeout_ms, double *mean, double *sd)
 {
     if (n <= 0 || !mean || !sd) {
@@ -88,56 +134,48 @@ esp_err_t scale_task_read_raw_mean(int n, uint32_t timeout_ms, double *mean, dou
     if (xSemaphoreTake(s_hx_mutex, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    double sum = 0.0;
-    double sq = 0.0;
-    int count = 0;
-    esp_err_t e = ESP_OK;
-    while (count < n) {
-        int64_t left_us = deadline - esp_timer_get_time();
-        if (left_us <= 0) {
-            e = ESP_ERR_TIMEOUT;
-            break;
-        }
-        int32_t raw;
-        uint32_t left_ms = (uint32_t)(left_us / 1000) + 1;
-        e = hx711_read(&raw, left_ms);
-        if (e != ESP_OK) {
-            break;
-        }
-        sum += (double)raw;
-        sq += (double)raw * (double)raw;
-        count++;
-        s_last_sample_ms = now_ms();
-    }
+    esp_err_t e = capture_locked(n, deadline, mean, sd);
     xSemaphoreGive(s_hx_mutex);
-    if (e != ESP_OK) {
-        return e;
-    }
-    double m = sum / count;
-    double var = sq / count - m * m;
-    *mean = m;
-    *sd = sqrt(var > 0.0 ? var : 0.0);
-    if (!isfinite(*mean) || !isfinite(*sd)) {
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-    return ESP_OK;
+    return e;
 }
 
-static esp_err_t do_tare(bool have_stored)
+static esp_err_t do_tare(bool automatic)
 {
+    TickType_t tare_wait = automatic ? 0 : pdMS_TO_TICKS(TARE_LOCK_MS);
+    if (xSemaphoreTake(s_tare_mutex, tare_wait) != pdTRUE) {
+        return automatic ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
+    }
+    esp_err_t result = ESP_ERR_TIMEOUT;
+    publish_status(ST_NOT_ZEROED);
+
+    double mean = 0.0;
+    double sd = 0.0;
+    int64_t deadline = esp_timer_get_time() + (int64_t)TARE_TIMEOUT_MS * 1000;
+    if (xSemaphoreTake(s_hx_mutex, pdMS_TO_TICKS(TARE_TIMEOUT_MS)) != pdTRUE) {
+        goto out;
+    }
+    if (s_locked) {
+        xSemaphoreGive(s_hx_mutex);
+        result = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+    result = capture_locked(TARE_SAMPLES, deadline, &mean, &sd);
+    xSemaphoreGive(s_hx_mutex);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "tare capture failed: %s", esp_err_to_name(result));
+        goto out;
+    }
+
     int32_t stored = 0;
-    if (have_stored) {
-        have_stored = load_stored_zero(&stored);
-    }
-    double mean;
-    double sd;
-    esp_err_t e = scale_task_read_raw_mean(TARE_SAMPLES, TARE_TIMEOUT_MS, &mean, &sd);
-    if (e != ESP_OK) {
-        ESP_LOGW(TAG, "tare capture failed: %s", esp_err_to_name(e));
-        return e;
-    }
+    bool have_stored = automatic && load_stored_zero(&stored);
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
+        result = ESP_ERR_TIMEOUT;
+        goto out;
+    }
+    if (automatic && s_core.zeroed) {
+        xSemaphoreGive(s_state_mutex);
+        result = ESP_ERR_INVALID_STATE;
+        goto out;
     }
     sensor_status_t st = scale_core_tare(&s_core, &s_cal, mean, sd, stored, have_stored);
     int32_t zero = scale_core_zero_raw(&s_core);
@@ -146,15 +184,21 @@ static esp_err_t do_tare(bool have_stored)
     if (st != ST_OK) {
         ESP_LOGW(TAG, "tare rejected: mean=%.1f sd=%.1f stored=%d have=%d", mean, sd, (int)stored, (int)have_stored);
         publish(&cur);
-        return ESP_ERR_INVALID_RESPONSE;
+        result = ESP_ERR_INVALID_RESPONSE;
+        goto out;
     }
+    s_zero_cache = zero;
     ESP_LOGI(TAG, "tare accepted: zero_raw=%d sd=%.1f", (int)zero, sd);
     int rc = store_zero(zero);
     if (rc != 0) {
         ESP_LOGE(TAG, "persisting zero_raw failed: %d", rc);
-        return ESP_FAIL;
+        result = ESP_FAIL;
+        goto out;
     }
-    return ESP_OK;
+    result = ESP_OK;
+out:
+    xSemaphoreGive(s_tare_mutex);
+    return result;
 }
 
 esp_err_t scale_task_tare(void)
@@ -170,14 +214,21 @@ void scale_task_calibration_lock(bool on)
     if (!s_started) {
         return;
     }
-    s_locked = on;
-    if (on) {
-        if (xSemaphoreTake(s_hx_mutex, pdMS_TO_TICKS(TARE_TIMEOUT_MS + HX_LOCK_WAIT_MS)) == pdTRUE) {
-            xSemaphoreGive(s_hx_mutex);
-        } else {
-            ESP_LOGW(TAG, "calibration lock: a read is still in progress");
+    if (!on) {
+        s_reset_pending = true;
+        s_locked = false;
+        return;
+    }
+    s_locked = true;
+    uint32_t last_log = 0;
+    while (xSemaphoreTake(s_hx_mutex, pdMS_TO_TICKS(HX_BARRIER_SLICE_MS)) != pdTRUE) {
+        uint32_t t = now_ms();
+        if (t - last_log >= 1000) {
+            ESP_LOGW(TAG, "calibration lock waiting for a read in progress");
+            last_log = t;
         }
     }
+    xSemaphoreGive(s_hx_mutex);
 }
 
 const cal_t *scale_task_cal(void)
@@ -193,6 +244,10 @@ esp_err_t scale_task_apply_cal(const cal_t *c)
     if (!s_started) {
         return ESP_ERR_INVALID_STATE;
     }
+    if ((size_t)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t) < APPLY_CAL_MIN_STACK) {
+        ESP_LOGE(TAG, "apply_cal: caller stack headroom below %u bytes", (unsigned)APPLY_CAL_MIN_STACK);
+        return ESP_ERR_NO_MEM;
+    }
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
@@ -204,6 +259,7 @@ esp_err_t scale_task_apply_cal(const cal_t *c)
         return ESP_FAIL;
     }
     memcpy(&s_cal, &s_stage, sizeof(s_cal));
+    scale_core_reset_filters(&s_core);
     xSemaphoreGive(s_state_mutex);
     ESP_LOGI(TAG, "calibration applied, seq=%u", (unsigned)s_cal.seq);
     return ESP_OK;
@@ -218,9 +274,15 @@ bool scale_task_latest(scale_reading_t *r, uint32_t *age_ms)
     if (xQueuePeek(s_queue, &s, 0) != pdTRUE) {
         return false;
     }
+    uint32_t age = now_ms() - s.ts_ms;
     *r = s.r;
+    if (age > SENSOR_TIMEOUT_MS && (r->status == ST_OK || r->status == ST_UNSTABLE)) {
+        r->status = ST_SENSOR_ERROR;
+        r->stable = false;
+        r->null_weight = true;
+    }
     if (age_ms) {
-        *age_ms = now_ms() - s.ts_ms;
+        *age_ms = age;
     }
     return true;
 }
@@ -231,8 +293,14 @@ static void step_sample(int32_t raw)
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
         return;
     }
+    if (s_reset_pending) {
+        s_reset_pending = false;
+        scale_core_reset_filters(&s_core);
+    }
     scale_reading_t r = scale_core_step(&s_core, &s_cal, raw, t);
+    s_zero_cache = scale_core_zero_raw(&s_core);
     xSemaphoreGive(s_state_mutex);
+    s_last_raw = raw;
     publish(&r);
 }
 
@@ -258,6 +326,57 @@ static bool core_zeroed(void)
     return z;
 }
 
+static uint32_t loop_read_timeout_ms(void)
+{
+    float sps = s_sps;
+    if (!(sps > 0.0f)) {
+        return LOOP_READ_MAX_MS;
+    }
+    float t = (float)LOOP_READ_PERIODS * 1000.0f / sps;
+    if (t < LOOP_READ_MIN_MS) {
+        return LOOP_READ_MIN_MS;
+    }
+    if (t > LOOP_READ_MAX_MS) {
+        return LOOP_READ_MAX_MS;
+    }
+    return (uint32_t)t;
+}
+
+static void try_measure_sps(void)
+{
+    if (xSemaphoreTake(s_hx_mutex, pdMS_TO_TICKS(HX_LOCK_WAIT_MS)) != pdTRUE) {
+        return;
+    }
+    if (s_locked) {
+        xSemaphoreGive(s_hx_mutex);
+        return;
+    }
+    float sps = 0.0f;
+    esp_err_t e = hx711_measure_sps(SPS_WINDOW_MS, &sps);
+    xSemaphoreGive(s_hx_mutex);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "HX711 sample rate not measured: %s", esp_err_to_name(e));
+        return;
+    }
+    if (sps < SPS_MIN || sps > SPS_MAX) {
+        ESP_LOGW(TAG, "HX711 measured %.1f SPS is out of range, keeping default timeouts", (double)sps);
+        return;
+    }
+    s_sps = sps;
+    s_last_sample_ms = now_ms();
+    ESP_LOGI(TAG, "HX711 detected, measured %.1f SPS", (double)sps);
+}
+
+static void log_status(void)
+{
+    snapshot_t s;
+    if (xQueuePeek(s_queue, &s, 0) != pdTRUE) {
+        return;
+    }
+    ESP_LOGI(TAG, "ADC: %d | Zero: %d | Net: %.1f | Weight: %.3f kg | Status: %s", (int)s_last_raw,
+             (int)s_zero_cache, (double)s.r.mean_net_counts, (double)s.r.kg, sensor_status_name(s.r.status));
+}
+
 static void scale_task_main(void *arg)
 {
     (void)arg;
@@ -269,30 +388,24 @@ static void scale_task_main(void *arg)
     ESP_LOGI(TAG, "calibration loaded from source %d, seq=%u, points=%d", (int)src, (unsigned)s_cal.seq,
              (int)s_cal.npoints);
 
-    float sps = 0.0f;
-    esp_err_t e = hx711_measure_sps(SPS_WINDOW_MS, &sps);
-    if (e == ESP_OK) {
-        s_sps = sps;
-        ESP_LOGI(TAG, "HX711 detected, measured %.1f SPS", (double)sps);
-    } else {
-        ESP_LOGW(TAG, "HX711 sample rate not measured: %s", esp_err_to_name(e));
-    }
-
-    uint32_t read_timeout_ms = LOOP_READ_MAX_MS;
-    if (s_sps > 0.0f) {
-        float t = (float)LOOP_READ_PERIODS * 1000.0f / s_sps;
-        read_timeout_ms = t < LOOP_READ_MIN_MS ? LOOP_READ_MIN_MS : (t > LOOP_READ_MAX_MS ? LOOP_READ_MAX_MS : (uint32_t)t);
-    }
-    ESP_LOGI(TAG, "loop read timeout %u ms", (unsigned)read_timeout_ms);
+    try_measure_sps();
+    ESP_LOGI(TAG, "loop read timeout %u ms", (unsigned)loop_read_timeout_ms());
 
     uint32_t boot = now_ms();
     uint32_t next_tare = boot + STARTUP_SETTLE_MS;
+    uint32_t next_sps = boot + SPS_RETRY_MS;
+    uint32_t last_log = boot;
     s_last_sample_ms = boot;
     bool lost = false;
     uint32_t last_paused = 0;
+    esp_err_t e;
 
     for (;;) {
         uint32_t t = now_ms();
+        if (t - last_log >= LOG_PERIOD_MS) {
+            last_log = t;
+            log_status();
+        }
         if (xSemaphoreTake(s_hx_mutex, pdMS_TO_TICKS(HX_LOCK_WAIT_MS)) != pdTRUE) {
             continue;
         }
@@ -307,7 +420,7 @@ static void scale_task_main(void *arg)
             continue;
         }
         int32_t raw;
-        e = hx711_read(&raw, read_timeout_ms);
+        e = hx711_read(&raw, loop_read_timeout_ms());
         xSemaphoreGive(s_hx_mutex);
         if (e == ESP_OK) {
             s_last_sample_ms = now_ms();
@@ -320,11 +433,16 @@ static void scale_task_main(void *arg)
             vTaskDelay(1);
             if (now_ms() - s_last_sample_ms >= SENSOR_TIMEOUT_MS) {
                 if (!lost) {
-                    ESP_LOGW(TAG, "no HX711 sample for %u ms", (unsigned)SENSOR_TIMEOUT_MS);
+                    ESP_LOGW(TAG, "no valid HX711 sample for %u ms (%s)", (unsigned)SENSOR_TIMEOUT_MS,
+                             esp_err_to_name(e));
                     lost = true;
                 }
                 sensor_lost();
             }
+        }
+        if (!(s_sps > 0.0f) && !lost && (int32_t)(now_ms() - next_sps) >= 0) {
+            try_measure_sps();
+            next_sps = now_ms() + SPS_RETRY_MS;
         }
         if (!s_locked && (int32_t)(now_ms() - next_tare) >= 0 && !core_zeroed()) {
             esp_err_t te = do_tare(true);
@@ -344,7 +462,8 @@ esp_err_t scale_task_start(void)
     s_queue = xQueueCreate(1, sizeof(snapshot_t));
     s_hx_mutex = xSemaphoreCreateMutex();
     s_state_mutex = xSemaphoreCreateMutex();
-    if (!s_queue || !s_hx_mutex || !s_state_mutex) {
+    s_tare_mutex = xSemaphoreCreateMutex();
+    if (!s_queue || !s_hx_mutex || !s_state_mutex || !s_tare_mutex) {
         return ESP_ERR_NO_MEM;
     }
     s_kv = kv_nvs_open(SCALE_KV_NAMESPACE);

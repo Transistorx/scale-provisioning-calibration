@@ -19,6 +19,11 @@
 #define SCALE_KV_NAMESPACE "recy"
 
 esp_err_t scale_task_start(void);
+
+/*
+ * Newest snapshot. A snapshot older than SENSOR_TIMEOUT_MS whose status is ST_OK or
+ * ST_UNSTABLE is returned as ST_SENSOR_ERROR with null_weight set.
+ */
 bool scale_task_latest(scale_reading_t *r, uint32_t *age_ms);
 
 /*
@@ -26,15 +31,18 @@ bool scale_task_latest(scale_reading_t *r, uint32_t *age_ms);
  * used as a sanity reference. Blocks up to TARE_TIMEOUT_MS. Returns ESP_OK when accepted
  * and persisted, ESP_ERR_INVALID_RESPONSE when rejected (noisy), ESP_ERR_TIMEOUT when the
  * sensor gives no samples, ESP_FAIL when accepted but the zero could not be saved (the
- * zero stays active until reboot).
+ * zero stays active until reboot). Tares are serialized; an automatic retry never overrides
+ * a user tare.
  */
 esp_err_t scale_task_tare(void);
 
 esp_err_t scale_task_read_raw_mean(int n, uint32_t timeout_ms, double *mean, double *sd);
 
 /*
- * While locked the scale task does not touch the HX711 and publishes ST_PAUSED. On return
- * from lock(true) no scale task read is in progress, so the caller may use hx711_read.
+ * While locked the scale task does not touch the HX711 and publishes ST_PAUSED. lock(true)
+ * returns only once no HX711 read is in progress. Calibration must read the sensor through
+ * scale_task_read_raw_mean only (never hx711_read directly), which is allowed while locked.
+ * lock(false) makes the scale task clear its filters before the next weight is published.
  */
 void scale_task_calibration_lock(bool on);
 
@@ -45,8 +53,10 @@ void scale_task_calibration_lock(bool on);
 const cal_t *scale_task_cal(void);
 
 /*
- * Saves via cal_store_save and installs on success. The caller task needs at least 4 KB
- * of free stack (cal_store_save uses up to 2.8 KB). Returns ESP_FAIL when the save fails
- * and nothing is installed.
+ * Saves via cal_store_save and installs on success, then clears the scale filters. The caller
+ * task needs at least 4096 bytes of free stack (cal_store_save uses up to 2.8 KB plus NVS);
+ * otherwise ESP_ERR_NO_MEM is returned and nothing is saved. The HTTP server task must be
+ * created with stack_size >= 8192. Returns ESP_FAIL when the save fails and nothing is
+ * installed.
  */
 esp_err_t scale_task_apply_cal(const cal_t *c);

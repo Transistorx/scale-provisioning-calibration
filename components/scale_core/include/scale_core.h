@@ -76,6 +76,12 @@ sensor_status_t scale_core_tare(scale_core_t *s, const cal_t *c, double mean_raw
 scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, uint32_t now_ms);
 
 void scale_core_sensor_lost(scale_core_t *s);
+
+/*
+ * Clears median, window, stable timing, armed and re-zero state while keeping the zero
+ * and tare reference. The reading is unstable until a full quiet window is seen again.
+ */
+void scale_core_reset_filters(scale_core_t *s);
 scale_reading_t scale_core_current(const scale_core_t *s);
 int32_t scale_core_zero_raw(const scale_core_t *s);
 int32_t scale_core_tare_raw(const scale_core_t *s);

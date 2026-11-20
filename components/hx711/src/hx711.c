@@ -88,7 +88,7 @@ bool hx711_ready(void)
     return s_inited && gpio_get_level(s_dt) == 0;
 }
 
-static int32_t IRAM_ATTR clock_out_sample(void)
+static bool IRAM_ATTR clock_out_sample(int32_t *out)
 {
     uint32_t v = 0;
     portENTER_CRITICAL(&s_lock);
@@ -105,11 +105,10 @@ static int32_t IRAM_ATTR clock_out_sample(void)
         gpio_ll_set_level(&GPIO, s_sck, 0);
         esp_rom_delay_us(HX711_PULSE_US);
     }
+    bool dout_high = gpio_ll_get_level(&GPIO, s_dt) != 0;
     portEXIT_CRITICAL(&s_lock);
-    if (v & 0x800000u) {
-        v |= 0xFF000000u;
-    }
-    return (int32_t)v;
+    *out = hx711_decode24(v);
+    return dout_high;
 }
 
 esp_err_t hx711_read(int32_t *raw, uint32_t timeout_ms)
@@ -123,8 +122,13 @@ esp_err_t hx711_read(int32_t *raw, uint32_t timeout_ms)
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     for (;;) {
         if (gpio_get_level(s_dt) == 0) {
-            *raw = clock_out_sample();
+            int32_t v;
+            bool dout_high = clock_out_sample(&v);
             xSemaphoreTake(s_ready_sem, 0);
+            if (!dout_high || !hx711_raw_is_valid(v)) {
+                return ESP_ERR_INVALID_RESPONSE;
+            }
+            *raw = v;
             return ESP_OK;
         }
         int64_t left_us = deadline - esp_timer_get_time();
@@ -167,7 +171,7 @@ esp_err_t hx711_measure_sps(uint32_t window_ms, float *sps)
         n++;
     }
     if (n < HX711_MIN_SPS_SAMPLES || t_last <= t_first) {
-        return ESP_ERR_TIMEOUT;
+        return e == ESP_OK ? ESP_ERR_TIMEOUT : e;
     }
     *sps = (float)n * 1000000.0f / (float)(t_last - t_first);
     return ESP_OK;
