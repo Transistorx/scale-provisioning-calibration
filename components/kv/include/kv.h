@@ -8,6 +8,8 @@ typedef struct {
     void *ctx;
 } kv_t;
 
+#define KV_NOT_FOUND (-1)
+
 #define KV_RAM_MAX_ENTRIES 8
 #define KV_RAM_KEY_MAX 16
 #define KV_RAM_VALUE_MAX 2048

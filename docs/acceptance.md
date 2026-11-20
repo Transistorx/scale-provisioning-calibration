@@ -73,7 +73,7 @@ Keep `old_nvs.bin` somewhere safe. If the import does not work, this file is the
    - `no legacy calibration to import` means nothing was found. This is the result if the old data was erased or is not there.
    - `calibration present, source N` means a calibration already existed (second and later boots).
    - `nvs erase and retry` means the NVS was wiped. It is followed by an ERROR line `NVS erased: saved Wi-Fi networks, calibration and any legacy Arduino calibration were lost`. Expect no import.
-   - `calibration read error, not importing` means flash could not be read at boot. Nothing was imported or overwritten. Reboot and check again.
+   - `calibration read error, not importing and not saving` means flash could not be read at boot. Nothing was imported or overwritten. Reboot and check again.
 5. If there was no import, recalibrate (test F). It takes a few minutes.
 6. The Calibration tab shows the banner "Default calibration - verify with a known weight" while no calibration exists (the `/api/cal` field `source` is `default`). The boot log prints the source name (`default`, `imported` or `calibrated`).
 7. If there was an import, the Calibration tab shows the banner "Imported - verify with a known weight". It stays until you do one real calibration test (test F). An imported calibration carries a very low weight, so one real test at a weight replaces the imported point at that weight.

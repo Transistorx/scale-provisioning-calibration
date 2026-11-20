@@ -40,6 +40,7 @@ static esp_err_t init_nvs(void)
         if (e != ESP_OK) {
             return e;
         }
+        ESP_LOGE(TAG, "NVS erased: saved Wi-Fi networks, calibration and any legacy Arduino calibration were lost");
         e = nvs_flash_init();
     }
     return e;
@@ -65,7 +66,11 @@ static void import_legacy_if_needed(const kv_t *kv)
     static cal_t c;
     cal_src_t src = cal_store_load(kv, &c);
     if (src != CAL_SRC_DEFAULT) {
-        ESP_LOGI(TAG, "calibration present, source %d", (int)src);
+        ESP_LOGI(TAG, "calibration present, source %d (%s)", (int)src, cal_source_name(&c));
+        return;
+    }
+    if (!cal_store_both_absent(kv)) {
+        ESP_LOGE(TAG, "calibration read error, not importing and not saving");
         return;
     }
     legacy_kv_ctx_t cc, co, ch;

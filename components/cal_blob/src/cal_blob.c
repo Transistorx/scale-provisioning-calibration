@@ -351,3 +351,15 @@ bool cal_store_restore_previous(const kv_t *kv, cal_t *c)
     *c = prev;
     return true;
 }
+
+bool cal_store_both_absent(const kv_t *kv)
+{
+    for (int s = 0; s < 2; s++) {
+        uint8_t b[1];
+        size_t len = sizeof(b);
+        if (kv->read(kv->ctx, slot_key(s), b, &len) != KV_NOT_FOUND) {
+            return false;
+        }
+    }
+    return true;
+}

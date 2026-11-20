@@ -25,6 +25,14 @@ cal_src_t cal_store_load(const kv_t *kv, cal_t *c);
 bool cal_store_restore_previous(const kv_t *kv, cal_t *c);
 
 /*
+ * True only when both calibration slots definitively do not exist: every slot read returned
+ * KV_NOT_FOUND. A read error, a present but unreadable or corrupt slot, and any other failure
+ * return false. cal_store_load maps all of these to CAL_SRC_DEFAULT; callers that must not
+ * overwrite a real calibration (the legacy import) use this to tell empty from unreadable.
+ */
+bool cal_store_both_absent(const kv_t *kv);
+
+/*
  * Worst-case stack per call, excluding the caller's own cal_t and kv backend.
  * B = CAL_BLOB_SIZE = 1196 bytes, C = sizeof(cal_t) = 1372 bytes, F = frame
  * and register spill allowance, taken as 256 bytes in total for the call chain.

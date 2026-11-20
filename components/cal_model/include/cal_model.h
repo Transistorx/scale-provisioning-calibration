@@ -23,6 +23,9 @@ typedef struct {
 typedef enum { CAL_OK, CAL_ERR_RANGE, CAL_ERR_FULL, CAL_ERR_ORDER, CAL_NEEDS_CONFIRM_OUTLIER } cal_result_t;
 
 void cal_init_default(cal_t *c);
+
+/* "imported" when imported_unverified, "default" when there are no points, else "calibrated". */
+const char *cal_source_name(const cal_t *c);
 cal_result_t cal_add_test(cal_t *c, float known_kg, cal_test_t t, bool confirm_outlier);
 float cal_point_counts(const cal_point_t *p);
 float cal_counts_to_kg(const cal_t *c, float net_counts);

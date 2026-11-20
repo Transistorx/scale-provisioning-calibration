@@ -1122,3 +1122,19 @@ TEST_CASE("test_json_weight_pending_kg_only_when_needs_confirm", TAG)
     prov_json_weight(buf, sizeof(buf), &v);
     TEST_ASSERT_NOT_NULL(strstr(buf, "\"pending_kg\":null"));
 }
+
+TEST_CASE("test_json_cal_source_field", TAG)
+{
+    cal_t c;
+    cal_init_default(&c);
+    char buf[1536];
+    TEST_ASSERT_TRUE(prov_json_cal(buf, sizeof(buf), &c, NULL, 1.0f, 30.0f) > 0);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"source\":\"default\""));
+    c.imported_unverified = 1;
+    TEST_ASSERT_TRUE(prov_json_cal(buf, sizeof(buf), &c, NULL, 1.0f, 30.0f) > 0);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"source\":\"imported\""));
+    c.imported_unverified = 0;
+    add_point(&c, 1.0f, 200000.0f);
+    TEST_ASSERT_TRUE(prov_json_cal(buf, sizeof(buf), &c, NULL, 1.0f, 30.0f) > 0);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"source\":\"calibrated\""));
+}

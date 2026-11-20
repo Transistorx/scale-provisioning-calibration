@@ -18,6 +18,17 @@ void cal_init_default(cal_t *c)
     c->default_factor = 1.0f / CAL_DEFAULT_COUNTS_PER_KG;
 }
 
+const char *cal_source_name(const cal_t *c)
+{
+    if (!c) {
+        return "default";
+    }
+    if (c->imported_unverified) {
+        return "imported";
+    }
+    return c->npoints == 0 ? "default" : "calibrated";
+}
+
 float cal_point_counts(const cal_point_t *p)
 {
     float wsum = 0.0f;

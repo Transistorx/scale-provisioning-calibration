@@ -358,3 +358,19 @@ TEST_CASE("test_absurd_counts_or_sd_return_ERR_RANGE", "[cal_model]")
     TEST_ASSERT_EQUAL_UINT8(0, c.npoints);
     TEST_ASSERT_EQUAL(CAL_OK, cal_add_test(&c, 1.0f, mk(16777215.0f, 5.0f, 20), false));
 }
+
+TEST_CASE("test_source_name_default_imported_calibrated", "[cal_model]")
+{
+    cal_t c;
+    cal_init_default(&c);
+    TEST_ASSERT_EQUAL_STRING("default", cal_source_name(&c));
+    TEST_ASSERT_EQUAL_STRING("default", cal_source_name(NULL));
+    cal_test_t t = {.counts = 200000.0f, .sd = 20.0f, .n = 30, .seq = 0};
+    TEST_ASSERT_EQUAL(CAL_OK, cal_add_test(&c, 1.0f, t, false));
+    TEST_ASSERT_EQUAL_STRING("calibrated", cal_source_name(&c));
+    c.imported_unverified = 1;
+    TEST_ASSERT_EQUAL_STRING("imported", cal_source_name(&c));
+    cal_init_default(&c);
+    c.imported_unverified = 1;
+    TEST_ASSERT_EQUAL_STRING("imported", cal_source_name(&c));
+}

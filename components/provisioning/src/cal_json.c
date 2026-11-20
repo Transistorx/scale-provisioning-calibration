@@ -230,8 +230,8 @@ size_t prov_json_cal(char *buf, size_t cap, const cal_t *c, const cal_quality_t 
         return 0;
     }
     bool have_q = q && c->npoints > 0;
-    jf(&j, "{\"model\":\"%s\",\"imported_unverified\":%s,\"npoints\":%u,\"max_points\":%d,\"full\":%s,\"grade\":\"%s\"",
-       c->model == CAL_MODEL_PIECEWISE ? "piecewise" : "line", c->imported_unverified ? "true" : "false", (unsigned)c->npoints,
+    jf(&j, "{\"model\":\"%s\",\"source\":\"%s\",\"imported_unverified\":%s,\"npoints\":%u,\"max_points\":%d,\"full\":%s,\"grade\":\"%s\"",
+       c->model == CAL_MODEL_PIECEWISE ? "piecewise" : "line", cal_source_name(c), c->imported_unverified ? "true" : "false", (unsigned)c->npoints,
        CAL_MAX_POINTS, c->npoints >= CAL_MAX_POINTS ? "true" : "false", have_q ? grade_name(q) : "none");
     if (c->npoints < CAL_MAX_POINTS && isfinite(suggest_kg) && suggest_kg > 0.0f) {
         jnum(&j, ",\"suggest_kg\":", suggest_kg, 3);

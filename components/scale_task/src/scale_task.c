@@ -526,8 +526,11 @@ static void scale_task_main(void *arg)
     cal_src_t src = cal_store_load(&s_kv, &s_cal);
     s_cal_loaded = true;
     xSemaphoreGive(s_state_mutex);
-    ESP_LOGI(TAG, "calibration loaded from source %d, seq=%u, points=%d", (int)src, (unsigned)s_cal.seq,
-             (int)s_cal.npoints);
+    ESP_LOGI(TAG, "calibration loaded from source %d (%s), seq=%u, points=%d", (int)src, cal_source_name(&s_cal),
+             (unsigned)s_cal.seq, (int)s_cal.npoints);
+    if (src == CAL_SRC_DEFAULT && !cal_store_both_absent(&s_kv)) {
+        ESP_LOGE(TAG, "calibration slots unreadable, running on the default calibration until recalibrated");
+    }
 
     try_measure_sps();
     ESP_LOGI(TAG, "loop read timeout %u ms", (unsigned)loop_read_timeout_ms());
