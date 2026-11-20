@@ -54,59 +54,62 @@ $qargs = @(
     "-global", "driver=timer.esp32.timg,property=wdt_disable,value=true"
 )
 
-$port = 5555
-$qargs += @("-serial", "tcp:127.0.0.1:$port,server,nowait")
-$proc = Start-Process -FilePath $qemu -ArgumentList ($qargs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -PassThru -WindowStyle Hidden -RedirectStandardError $err
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+$listener.Stop()
+$qargs += @("-serial", "tcp:127.0.0.1:$port,server")
 
-$client = $null
-$connectDeadline = (Get-Date).AddSeconds(20)
-while (-not $client -and (Get-Date) -lt $connectDeadline) {
-    try { $client = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $port) } catch { Start-Sleep -Milliseconds 200 }
-}
-if (-not $client) { if (-not $proc.HasExited) { $proc.Kill() }; Write-Host "could not connect to QEMU serial"; exit 1 }
-$stream = $client.GetStream()
 $sb = New-Object System.Text.StringBuilder
-$buf = New-Object byte[] 4096
-$readTask = $stream.ReadAsync($buf, 0, $buf.Length)
-
-function Send-Line([string]$s) {
-    $b = [Text.Encoding]::ASCII.GetBytes($s + "`
-")
-    $stream.Write($b, 0, $b.Length)
-    $stream.Flush()
-}
-
-if ($Filter -notmatch '^(\*|\[|")') { $Filter = '"' + $Filter + '"' }
-$sentMenu = $false
-$sentSel = $false
-$deadline = (Get-Date).AddSeconds($TimeoutSec)
 $result = $null
-while ((Get-Date) -lt $deadline) {
-    if ($readTask.Wait(200)) {
-        $n = $readTask.Result
-        if ($n -le 0) { break }
-        [void]$sb.Append([Text.Encoding]::ASCII.GetString($buf, 0, $n))
-        $readTask = $stream.ReadAsync($buf, 0, $buf.Length)
-    }
-    $text = $sb.ToString()
-    if (-not $sentMenu -and $text -match "Press ENTER to see the list of tests") {
-        Send-Line ""
-        $sentMenu = $true
-    }
-    if ($sentMenu -and -not $sentSel -and $text -match "Enter test for running") {
-        Send-Line $Filter
-        $sentSel = $true
-    }
-    if ($sentSel) {
-        $m = [regex]::Match($text, "(\d+) Tests (\d+) Failures (\d+) Ignored\s+(OK|FAIL)")
-        if ($m.Success) { $result = $m; break }
-    }
-}
-$client.Close()
+$client = $null
+$proc = $null
+try {
+    $proc = Start-Process -FilePath $qemu -ArgumentList ($qargs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -PassThru -WindowStyle Hidden -RedirectStandardError $err
 
-if (-not $proc.HasExited) { $proc.Kill() }
-$proc.WaitForExit()
-[IO.File]::WriteAllText($log, $sb.ToString())
+    $connectDeadline = (Get-Date).AddSeconds(20)
+    while (-not $client -and (Get-Date) -lt $connectDeadline) {
+        if ($proc.HasExited) { break }
+        try { $client = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $port) } catch { Start-Sleep -Milliseconds 200 }
+    }
+    if (-not $client) { Write-Host "could not connect to QEMU serial on port $port"; exit 1 }
+    $stream = $client.GetStream()
+    $buf = New-Object byte[] 4096
+    $readTask = $stream.ReadAsync($buf, 0, $buf.Length)
+
+    if ($Filter -notmatch '^(\*|\[|")') { $Filter = '"' + $Filter + '"' }
+    $sentMenu = $false
+    $sentSel = $false
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if ($readTask.Wait(200)) {
+            $n = $readTask.Result
+            if ($n -le 0) { break }
+            [void]$sb.Append([Text.Encoding]::ASCII.GetString($buf, 0, $n))
+            $readTask = $stream.ReadAsync($buf, 0, $buf.Length)
+        }
+        $text = $sb.ToString()
+        if (-not $sentMenu -and $text -match "Press ENTER to see the list of tests") {
+            $stream.Write([byte[]](10), 0, 1)
+            $stream.Flush()
+            $sentMenu = $true
+        }
+        if ($sentMenu -and -not $sentSel -and $text -match "Enter test for running") {
+            $b = [Text.Encoding]::ASCII.GetBytes($Filter) + [byte[]](10)
+            $stream.Write($b, 0, $b.Length)
+            $stream.Flush()
+            $sentSel = $true
+        }
+        if ($sentSel) {
+            $m = [regex]::Match($text, "(\d+) Tests (\d+) Failures (\d+) Ignored\s+(OK|FAIL)")
+            if ($m.Success) { $result = $m; break }
+        }
+    }
+} finally {
+    if ($client) { $client.Close() }
+    if ($proc) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; $proc.WaitForExit(5000) | Out-Null }
+    [IO.File]::WriteAllText($log, $sb.ToString())
+}
 
 $text = $sb.ToString()
 $idx = $text.IndexOf("Enter test for running")
