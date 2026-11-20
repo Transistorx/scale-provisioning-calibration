@@ -27,6 +27,7 @@ typedef struct {
     uint32_t zero_return_ms;
     float rezero_max_kg;
     float tare_vs_stored_max_kg;
+    uint32_t armed_window_ms;
 } scale_cfg_t;
 
 typedef struct scale_core {
@@ -36,6 +37,8 @@ typedef struct scale_core {
     bool zeroed;
     sensor_status_t zero_status;
     bool armed;
+    bool armed_returned;
+    uint32_t armed_returned_at;
     int32_t med[SCALE_MEDIAN_SIZE];
     uint8_t med_idx;
     uint8_t med_n;

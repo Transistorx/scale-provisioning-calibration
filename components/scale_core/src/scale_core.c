@@ -43,6 +43,7 @@ void scale_cfg_default(scale_cfg_t *cfg)
     cfg->zero_return_ms = 5000;
     cfg->rezero_max_kg = 0.05f;
     cfg->tare_vs_stored_max_kg = 0.2f;
+    cfg->armed_window_ms = 60000;
 }
 
 void scale_core_init(scale_core_t *s, const scale_cfg_t *cfg)
@@ -75,6 +76,7 @@ sensor_status_t scale_core_tare(scale_core_t *s, const cal_t *c, double mean_raw
     s->zeroed = false;
     s->zero_status = ST_ZERO_ERROR;
     s->armed = false;
+    s->armed_returned = false;
     reset_filters(s);
     s->last = make_reading(0.0f, ST_ZERO_ERROR, 0.0f);
 
@@ -199,8 +201,18 @@ scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, ui
     bool live_stable = quiet && (uint32_t)(now_ms - s->stable_since) >= STABLE_MS;
     sensor_status_t status = live_stable ? ST_OK : ST_UNSTABLE;
 
-    if (live_stable && kg > s->cfg.rezero_max_kg + ZERO_BAND_KG) {
+    float loaded_kg = s->cfg.rezero_max_kg + ZERO_BAND_KG;
+    if (live_stable && kg > loaded_kg) {
         s->armed = true;
+        s->armed_returned = false;
+    } else if (s->armed && kg <= loaded_kg) {
+        if (!s->armed_returned) {
+            s->armed_returned = true;
+            s->armed_returned_at = now_ms;
+        } else if ((uint32_t)(now_ms - s->armed_returned_at) >= s->cfg.armed_window_ms) {
+            s->armed = false;
+            s->armed_returned = false;
+        }
     }
 
     int32_t candidate = 0;
@@ -213,6 +225,7 @@ scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, ui
         if ((uint32_t)(now_ms - s->rz_since) >= s->cfg.zero_return_ms) {
             s->zero_raw = candidate;
             s->armed = false;
+            s->armed_returned = false;
             reset_filters(s);
             s->last = make_reading(0.0f, ST_UNSTABLE, 0.0f);
             return s->last;
@@ -233,6 +246,8 @@ scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, ui
 
 void scale_core_sensor_lost(scale_core_t *s)
 {
+    s->armed = false;
+    s->armed_returned = false;
     reset_filters(s);
     s->last = make_reading(0.0f, ST_SENSOR_ERROR, 0.0f);
 }

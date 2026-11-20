@@ -260,6 +260,65 @@ TEST_CASE("test_item_above_band_is_not_tared_away", "[scale_core]")
     o = feed_ms(&r, 0.040f, 30000);
     TEST_ASSERT_FLOAT_WITHIN(0.004f, 0.040f, o.kg);
     TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+
+    rig_init(&r, 12, 1000);
+    load_stable(&r, 1.0f);
+    o = feed_ms(&r, 0.080f, 30000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_FLOAT_WITHIN(0.004f, 0.080f, o.kg);
+    TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+
+    rig_init(&r, 12, 1000);
+    load_stable(&r, 1.0f);
+    feed_ms(&r, 0.0f, 12000);
+    o = feed_ms(&r, 0.040f, 30000);
+    TEST_ASSERT_FLOAT_WITHIN(0.004f, 0.040f, o.kg);
+    TEST_ASSERT_INT_WITHIN(150, ZERO_RAW, scale_core_zero_raw(&r.s));
+}
+
+static void item_after_removal(uint32_t period, uint32_t window_ms, bool expect_absorbed)
+{
+    scale_cfg_t cfg;
+    scale_cfg_default(&cfg);
+    cfg.armed_window_ms = window_ms;
+    rig_t r;
+    rig_init_cfg(&r, period, 9000, &cfg);
+    load_stable(&r, 1.0f);
+    feed_ms(&r, 0.0f, 4500);
+    scale_reading_t o = feed_ms(&r, 0.040f, 15000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    if (expect_absorbed) {
+        TEST_ASSERT_EQUAL_FLOAT(0.0f, o.kg);
+        TEST_ASSERT_INT_WITHIN(150, ZERO_RAW + (int32_t)lroundf(0.040f * CPK), scale_core_zero_raw(&r.s));
+    } else {
+        TEST_ASSERT_FLOAT_WITHIN(0.004f, 0.040f, o.kg);
+        TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+    }
+}
+
+TEST_CASE("test_item_placed_after_armed_window_expired_is_not_tared", "[scale_core]")
+{
+    TEST_ASSERT_EQUAL_UINT32(60000, ({ scale_cfg_t d; scale_cfg_default(&d); d.armed_window_ms; }));
+    item_after_removal(12, 3000, false);
+    item_after_removal(100, 3000, false);
+}
+
+TEST_CASE("test_item_within_zero_return_hold_is_absorbed_documented_tradeoff", "[scale_core]")
+{
+    item_after_removal(12, 60000, true);
+    item_after_removal(100, 60000, true);
+}
+
+TEST_CASE("test_sensor_lost_clears_armed_so_creep_is_not_rezeroed_positive", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 12, 1000);
+    load_stable(&r, 1.0f);
+    scale_core_sensor_lost(&r.s);
+    scale_reading_t o = feed_ms(&r, 0.020f, 15000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_FLOAT_WITHIN(0.004f, 0.020f, o.kg);
+    TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
 }
 
 TEST_CASE("test_negative_beyond_band_is_zero_error", "[scale_core]")
@@ -270,11 +329,33 @@ TEST_CASE("test_negative_beyond_band_is_zero_error", "[scale_core]")
     TEST_ASSERT_EQUAL(ST_ZERO_ERROR, o.status);
     TEST_ASSERT_TRUE(o.null_weight);
     TEST_ASSERT_TRUE(o.kg < -0.020f);
-    rig_init(&r, 12, 1000);
-    o = feed_ms(&r, -0.100f, 20000);
-    TEST_ASSERT_EQUAL(ST_ZERO_ERROR, o.status);
-    TEST_ASSERT_TRUE(o.kg < -0.090f);
     TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+}
+
+TEST_CASE("test_negative_beyond_rezero_max_held_is_never_rezeroed", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 12, 1000);
+    scale_reading_t o = feed_ms(&r, -0.080f, 20000);
+    TEST_ASSERT_EQUAL(ST_ZERO_ERROR, o.status);
+    TEST_ASSERT_TRUE(o.null_weight);
+    TEST_ASSERT_TRUE(o.kg < -0.070f);
+    TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+}
+
+TEST_CASE("test_negative_drift_without_removal_rezeroed_once_then_total_capped", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 12, 1000);
+    scale_reading_t o = feed_ms(&r, -0.030f, 15000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, o.kg);
+    int32_t z = scale_core_zero_raw(&r.s);
+    TEST_ASSERT_INT_WITHIN(120, ZERO_RAW - (int32_t)lroundf(0.030f * CPK), z);
+    o = feed_ms(&r, -0.070f, 15000);
+    TEST_ASSERT_EQUAL(ST_ZERO_ERROR, o.status);
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, -0.040f, o.kg);
+    TEST_ASSERT_EQUAL(z, scale_core_zero_raw(&r.s));
 }
 
 TEST_CASE("test_tare_rejects_noisy_bin", "[scale_core]")
