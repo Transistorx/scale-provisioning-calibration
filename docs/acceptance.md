@@ -20,8 +20,8 @@ Nothing in this firmware has run on real hardware before this guide. You are the
 
 1. It reads the HX711 and turns the reading into kilograms using your calibration.
 2. At start-up it waits 30 seconds for the scale to settle, then sets zero (tare) with the bin empty.
-3. It connects to Wi-Fi (two saved networks, called slot 1 and slot 2) and posts the weight to the server about every 10 seconds as device scale-01.
-4. It turns the buzzer on at 8.0 kg and off again at 7.95 kg. It turns it off on any sensor error.
+3. It connects to Wi-Fi (two saved networks, called slot 1 and slot 2) and posts the weight to the server about once per second as device scale-01 (the interval becomes 10 seconds only after the server answers 401, wrong device key).
+4. It turns the buzzer on at 8.0 kg and off again at 7.95 kg. It turns it off on any sensor error, when paused or not zeroed.
 5. If it cannot get online, or you hold the BOOT button, it opens its own Wi-Fi network named RecyScale-XXXX with a setup page (Wi-Fi and Calibration tabs).
 6. It stores the calibration in flash so it survives power loss, and keeps one previous copy.
 
@@ -48,6 +48,14 @@ What this means, stated carefully:
 - Danger: at boot the firmware ERASES the whole NVS partition if NVS reports no free pages or a newer version (`init_nvs` in `main/app_main.c`, log line starts with `nvs erase and retry`). If that happens the old calibration is gone, and so are saved Wi-Fi settings (they are re-seeded from your secrets file, section 3).
 - An imported calibration is a best guess. The firmware marks it as unverified until you do one real calibration test.
 
+### Before the first flash
+
+Back up the old NVS area BEFORE you flash anything, with the old sketch still on the board and the board on its COM port:
+
+`esptool read_flash 0x9000 0x5000 old_nvs.bin`
+
+Keep `old_nvs.bin` somewhere safe. If the import does not work, this file is the only copy of the old calibration. Note that the Arduino Wi-Fi driver may have kept the old Wi-Fi name and password in plain text in that area, so keep the file private and do not share it.
+
 ### Safe procedure
 
 1. With the OLD sketch still on the board, open the serial monitor and type `show` then Enter. The sketch prints its calibration.
@@ -64,9 +72,11 @@ What this means, stated carefully:
    - `legacy calibration imported and saved: UNVERIFIED, recalibrate and verify with known weights` means the import worked.
    - `no legacy calibration to import` means nothing was found. This is the result if the old data was erased or is not there.
    - `calibration present, source N` means a calibration already existed (second and later boots).
-   - `nvs erase and retry` means the NVS was wiped. Expect no import.
+   - `nvs erase and retry` means the NVS was wiped. It is followed by an ERROR line `NVS erased: saved Wi-Fi networks, calibration and any legacy Arduino calibration were lost`. Expect no import.
+   - `calibration read error, not importing` means flash could not be read at boot. Nothing was imported or overwritten. Reboot and check again.
 5. If there was no import, recalibrate (test F). It takes a few minutes.
-6. If there was an import, the Calibration tab shows the banner "Imported - verify with a known weight". It stays until you do one real calibration test (test F).
+6. The Calibration tab shows the banner "Default calibration - verify with a known weight" while no calibration exists (the `/api/cal` field `source` is `default`). The boot log prints the source name (`default`, `imported` or `calibrated`).
+7. If there was an import, the Calibration tab shows the banner "Imported - verify with a known weight". It stays until you do one real calibration test (test F). An imported calibration carries a very low weight, so one real test at a weight replaces the imported point at that weight.
 
 ## 3. Building and flashing
 
@@ -74,7 +84,7 @@ What this means, stated carefully:
 
 1. Install ESP-IDF v6.1 on Windows.
 2. Open PowerShell and run: `. C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1`
-3. Go to the project folder: `cd C:\Users\BITS\Desktop\ctu\recyconnect_scale_idf`
+3. Go to the project folder (the folder that contains `partitions.csv`) with `cd`.
 
 ### Create your secrets file
 
@@ -119,6 +129,14 @@ Look for these lines. Timestamps and extra lines will differ. The text is taken 
 
 Do not raise the HTTP client log level to DEBUG. It would print request headers, including the device key.
 
+### Start-up timing and the buzzer
+
+After every power-up the buzzer cannot sound for about 35 to 42 seconds: the sample rate is measured first (about 3 s), then the scale waits 30 s to settle, then the tare takes up to 8 s, then the reading has to stabilise. If the device resets while a heavy load is on the bin, the boot tare is refused (status zero_error, buzzer off) until the bin is emptied and the scale is tared or restarted.
+
+### Security note
+
+The setup access point is open (no password). While provisioning is active, anyone in radio range can change things: tare, calibration reset or restore, the device key and Wi-Fi slot 2. The provisioning window lasts 10 minutes. Use it only when you are present.
+
 ## 4. Acceptance tests
 
 Fill in the Result column with PASS, FAIL or the number you saw. Use Notes for anything odd.
@@ -137,9 +155,9 @@ Fill in the Result column with PASS, FAIL or the number you saw. Use Notes for a
 | Step | What to do | Expected | Result | Notes |
 |---|---|---|---|---|
 | B1 | Boot with your Wi-Fi on. | `connecting, slot 1` then `got ip`. | | |
-| B2 | Wait for posts. | `HTTP: 200` about every 10 s. Real posts to the production server were approved for this test. Device id is scale-01. | | |
+| B2 | Wait for posts. | `HTTP: 200` about once per second (the log prints a post line when the code changes and about every 30 posts). Real posts to the production server were approved for this test. Device id is scale-01. | | |
 | B3 | Check the server for scale-01. | Weights appear. | | |
-| B4 | Wrong device key: set a wrong key (setup page, E6) and reboot. | `HTTP: 401` and `server rejected the device key`. It keeps trying every 10 s. No crash. Put the right key back afterwards. | | |
+| B4 | Wrong device key: set a wrong key (setup page, E6) and reboot. | `HTTP: 401` and `server rejected the device key`. It keeps trying every 10 s (the interval after a 401). No crash. Put the right key back afterwards. | | |
 | B5 | Turn the router off. | `disconnected, reason=...`, `link lost`. Retries about every 15 s, alternating slots. After about 60 s: `restarting Wi-Fi connection`. | | |
 | B6 | Turn the router on. | It reconnects by itself. | | |
 | B7 | Slot 2 valid, slot 1 not available. | `connecting, slot 2` and it connects. | | |
@@ -205,7 +223,8 @@ Do this in provisioning mode, in the Calibration tab. Use 3 weights, for example
 | F7 | Change the typed value back to 1 and press Calibrate. | The confirm button goes away. It measures normally. (Confirm is bound to the exact value you typed.) | | |
 | F8 | Repeat F2-F5 with 2 kg. | A second row. | | |
 | F9 | Repeat F2-F5 with 5 kg. | A third row. | | |
-| F10 | Imported calibration only: the banner "Imported - verify with a known weight". | It disappears after the first real test. | | |
+| F10 | Imported calibration only: the banner "Imported - verify with a known weight". | It disappears after the first real test, and the first real test at a weight outweighs the imported point at that weight. | | |
+| F11 | Default calibration only (nothing saved or imported): the banner "Default calibration - verify with a known weight". | It disappears after the first real test. | | |
 
 Fill in:
 
@@ -322,9 +341,10 @@ Verify result: spread ____ g, zero return ____ g, error ____ g.
 
 ## 6. Known limitations and what is not done
 
-- Learned noise and zero-return statistics have no producer yet. The thresholds stay at defaults. The accumulation of calibration tests is done.
+- Calibration sessions do learn a noise value (it loosens or tightens the stability band, growth capped at 1.25 times per session). Zero-return learning and a noise-based re-zero band are NOT implemented: the re-zero thresholds stay at defaults.
+- The earlier problem where an imported calibration outweighed real tests is fixed: imported points now carry a very low weight, so a real test dominates.
 - Nothing has run on real hardware before this guide.
-- The setup portal is an OPEN access point. Anyone in range can reach it while provisioning is active. Writes need a custom header, but there is no password. Use provisioning only when needed.
+- The setup portal is an OPEN access point. Anyone in range can reach it while provisioning is active. Writes need a custom header, but there is no password. Use provisioning only when needed (see the Security note in section 3).
 - An object lighter than about 30-50 g placed right after a heavy item is removed can be zeroed away by the automatic re-zero. This is bounded and configurable.
 - If NVS fails permanently the buzzer has no readings. The device logs an error every 10 s.
 - Do not raise the HTTP client log level to DEBUG. It prints request headers including the device key.

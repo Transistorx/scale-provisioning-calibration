@@ -4,3 +4,4 @@ sdkconfig
 sdkconfig.old
 secrets.cmake
 sdkconfig.secrets
+.superpowers/
