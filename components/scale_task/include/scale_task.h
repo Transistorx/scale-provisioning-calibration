@@ -54,9 +54,22 @@ const cal_t *scale_task_cal(void);
 
 /*
  * Saves via cal_store_save and installs on success, then clears the scale filters. The caller
- * task needs at least 4096 bytes of free stack (cal_store_save uses up to 2.8 KB plus NVS);
+ * task needs at least 4096 bytes of free stack (current headroom, measured at the call) (cal_store_save uses up to 2.8 KB plus NVS);
  * otherwise ESP_ERR_NO_MEM is returned and nothing is saved. The HTTP server task must be
  * created with stack_size >= 8192. Returns ESP_FAIL when the save fails and nothing is
  * installed.
  */
 esp_err_t scale_task_apply_cal(const cal_t *c);
+
+/*
+ * Copies the live calibration under the state mutex (bounded wait). Returns
+ * ESP_ERR_INVALID_STATE until the scale task has loaded its calibration, ESP_ERR_TIMEOUT when
+ * the mutex is busy; *out is untouched on any error.
+ */
+esp_err_t scale_task_cal_copy(cal_t *out);
+
+/*
+ * Saves the live calibration as it is, atomically with respect to apply_cal, without
+ * installing anything or resetting filters. Same caller stack requirement as apply_cal.
+ */
+esp_err_t scale_task_persist_live(void);

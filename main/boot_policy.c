@@ -19,3 +19,8 @@ bool learned_stats_should_write(uint32_t now_s, uint32_t last_write_s, float cha
     }
     return (uint32_t)(now_s - last_write_s) >= LEARNED_STATS_MIN_INTERVAL_S;
 }
+
+nvs_fail_t nvs_fail_action(uint32_t restarts_so_far)
+{
+    return restarts_so_far < NVS_FAIL_MAX_RESTARTS ? NVS_FAIL_RESTART : NVS_FAIL_STAY;
+}

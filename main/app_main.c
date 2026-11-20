@@ -1,7 +1,9 @@
 #include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/gpio.h"
+#include "esp_attr.h"
+#include "esp_timer.h"
+#include "button_monitor.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
@@ -18,10 +20,10 @@
 #include "seeds.h"
 #include "wifi_store.h"
 
-#define BOOT_BUTTON_GPIO 0
-#define BOOT_HOLD_MS 3000
-#define BOOT_POLL_MS 50
-#define WIFI_WAIT_MS 30000u
+#define NVS_FAIL_MAGIC 0x4E56464Cu
+#define NVS_FAIL_DELAY_MS 5000
+#define NVS_FAIL_LOG_MS 10000
+#define WIFI_MIN_WAIT_MS 100u
 #define PROV_TIMEOUT_MS (10u * 60u * 1000u)
 #define AP_SSID_CAP 40
 #define APP_NS "recy"
@@ -82,27 +84,38 @@ static void import_legacy_if_needed(const kv_t *kv)
     ESP_LOGW(TAG, "legacy calibration imported and saved: UNVERIFIED, recalibrate and verify with known weights");
 }
 
-static bool boot_button_held_3s(void)
+static RTC_NOINIT_ATTR struct {
+    uint32_t magic;
+    uint32_t count;
+} s_nvs_fail;
+
+static void nvs_fail_reset(void)
 {
-    gpio_config_t io = {
-        .pin_bit_mask = 1ULL << BOOT_BUTTON_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    esp_err_t e = gpio_config(&io);
-    if (e != ESP_OK) {
-        ESP_LOGE(TAG, "boot button gpio_config failed: %s", esp_err_to_name(e));
-        return false;
+    s_nvs_fail.magic = NVS_FAIL_MAGIC;
+    s_nvs_fail.count = 0;
+}
+
+static void nvs_fail_handle(esp_err_t e)
+{
+    if (s_nvs_fail.magic != NVS_FAIL_MAGIC) {
+        nvs_fail_reset();
     }
-    for (int waited = 0; waited < BOOT_HOLD_MS; waited += BOOT_POLL_MS) {
-        if (gpio_get_level(BOOT_BUTTON_GPIO) != 0) {
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(BOOT_POLL_MS));
+    if (nvs_fail_action(s_nvs_fail.count) == NVS_FAIL_RESTART) {
+        s_nvs_fail.count++;
+        ESP_LOGE(TAG, "nvs init failed: %s, restart %u of %u in %d ms", esp_err_to_name(e), (unsigned)s_nvs_fail.count,
+                 (unsigned)NVS_FAIL_MAX_RESTARTS, NVS_FAIL_DELAY_MS);
+        vTaskDelay(pdMS_TO_TICKS(NVS_FAIL_DELAY_MS));
+        esp_restart();
     }
-    return true;
+    for (;;) {
+        ESP_LOGE(TAG, "storage failure, weighing disabled: %s", esp_err_to_name(e));
+        vTaskDelay(pdMS_TO_TICKS(NVS_FAIL_LOG_MS));
+    }
+}
+
+static uint32_t uptime_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
 void app_main(void)
@@ -111,13 +124,18 @@ void app_main(void)
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "buzzer_start failed: %s", esp_err_to_name(e));
     }
+    e = button_monitor_start();
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "button_monitor_start failed: %s", esp_err_to_name(e));
+    }
     ESP_LOGI(TAG, "recyconnect scale starting");
 
     e = init_nvs();
     if (e != ESP_OK) {
-        ESP_LOGE(TAG, "nvs init failed: %s", esp_err_to_name(e));
+        nvs_fail_handle(e);
         return;
     }
+    nvs_fail_reset();
 
     kv_t kv = kv_nvs_open(APP_NS);
     int rc = wifi_store_seed(&kv, seed_ssid(), seed_pass(), seed_device_key());
@@ -143,10 +161,16 @@ void app_main(void)
         ESP_LOGE(TAG, "housekeeping_start failed: %s", esp_err_to_name(e));
     }
 
-    bool held = boot_button_held_3s();
+    uint32_t t = uptime_ms();
+    if (t < BOOT_GRACE_MS) {
+        vTaskDelay(pdMS_TO_TICKS(BOOT_GRACE_MS - t));
+    }
+    bool held = button_monitor_held();
     bool wifi_ok = false;
     if (!held) {
-        wifi_ok = net_client_wait_connected(WIFI_WAIT_MS);
+        t = uptime_ms();
+        uint32_t left = t < BOOT_WIFI_WINDOW_MS ? BOOT_WIFI_WINDOW_MS - t : WIFI_MIN_WAIT_MS;
+        wifi_ok = net_client_wait_connected(left);
     }
     boot_mode_t mode = boot_policy_decide(held, wifi_ok, prev_timeout);
     ESP_LOGI(TAG, "boot mode %s (held=%d wifi=%d prev_timeout=%d)", mode == BOOT_PROVISION ? "PROVISION" : "NORMAL",

@@ -2,6 +2,7 @@
 #include <string.h>
 #include "unity.h"
 #include "boot_policy.h"
+#include "button_hold.h"
 #include "learned_stats.h"
 #include "legacy_pack.h"
 
@@ -109,4 +110,74 @@ TEST_CASE("test_legacy_pack_i32_le", "[boot_policy]")
     legacy_pack_i32_le(8, b);
     TEST_ASSERT_EQUAL_UINT8(8, b[0]);
     TEST_ASSERT_EQUAL_UINT8(0, b[3]);
+}
+
+TEST_CASE("test_nvs_fail_action_bounded_restarts", "[boot_policy]")
+{
+    TEST_ASSERT_EQUAL(NVS_FAIL_RESTART, nvs_fail_action(0));
+    TEST_ASSERT_EQUAL(NVS_FAIL_RESTART, nvs_fail_action(2));
+    TEST_ASSERT_EQUAL(NVS_FAIL_STAY, nvs_fail_action(3));
+    TEST_ASSERT_EQUAL(NVS_FAIL_STAY, nvs_fail_action(0xFFFFFFFFu));
+}
+
+TEST_CASE("test_button_hold_exactly_3000ms", "[boot_policy]")
+{
+    button_hold_t b;
+    button_hold_init(&b);
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 1000));
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 3999));
+    TEST_ASSERT_TRUE(button_hold_update(&b, true, 4000));
+    TEST_ASSERT_TRUE(button_hold_update(&b, true, 9000));
+}
+
+TEST_CASE("test_button_hold_high_sample_resets", "[boot_policy]")
+{
+    button_hold_t b;
+    button_hold_init(&b);
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 0));
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 2900));
+    TEST_ASSERT_FALSE(button_hold_update(&b, false, 2920));
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 2940));
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 5939));
+    TEST_ASSERT_TRUE(button_hold_update(&b, true, 5940));
+}
+
+TEST_CASE("test_button_hold_never_pressed", "[boot_policy]")
+{
+    button_hold_t b;
+    button_hold_init(&b);
+    for (uint32_t t = 0; t < 20000; t += 20) {
+        TEST_ASSERT_FALSE(button_hold_update(&b, false, t));
+    }
+}
+
+TEST_CASE("test_button_hold_now_ms_wraparound", "[boot_policy]")
+{
+    button_hold_t b;
+    button_hold_init(&b);
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 0xFFFFFC00u));
+    TEST_ASSERT_FALSE(button_hold_update(&b, true, 0x00000500u));
+    TEST_ASSERT_TRUE(button_hold_update(&b, true, 0x00000BB8u));
+}
+
+TEST_CASE("test_decide_rebaselines_on_seq_change", "[boot_policy]")
+{
+    cal_t base = make_cal(10.0f, 500.0f, 4.0f);
+    base.seq = 5;
+    cal_t now = make_cal(50.0f, 900.0f, 9.0f);
+    now.seq = 6;
+    TEST_ASSERT_EQUAL(HK_REBASELINE, learned_stats_decide(&now, &base, 5, 100000, 0));
+}
+
+TEST_CASE("test_decide_persists_only_on_change_and_interval", "[boot_policy]")
+{
+    cal_t base = make_cal(10.0f, 500.0f, 4.0f);
+    base.seq = 5;
+    cal_t now = make_cal(12.0f, 500.0f, 4.0f);
+    now.seq = 5;
+    TEST_ASSERT_EQUAL(HK_PERSIST, learned_stats_decide(&now, &base, 5, 100000, 0));
+    TEST_ASSERT_EQUAL(HK_NONE, learned_stats_decide(&now, &base, 5, 100, 0));
+    cal_t same = base;
+    TEST_ASSERT_EQUAL(HK_NONE, learned_stats_decide(&same, &base, 5, 100000, 0));
+    TEST_ASSERT_EQUAL(HK_NONE, learned_stats_decide(NULL, &base, 5, 100000, 0));
 }

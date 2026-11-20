@@ -1,4 +1,5 @@
 #include <math.h>
+#include "boot_policy.h"
 #include "learned_stats.h"
 
 static float field_ratio(float now, float old)
@@ -32,4 +33,16 @@ float learned_change_ratio(const cal_t *now, const cal_t *persisted)
         r = z;
     }
     return r;
+}
+
+hk_action_t learned_stats_decide(const cal_t *now, const cal_t *baseline, uint32_t last_seen_seq, uint32_t now_s,
+                                 uint32_t last_write_s)
+{
+    if (!now || !baseline) {
+        return HK_NONE;
+    }
+    if (now->seq != last_seen_seq) {
+        return HK_REBASELINE;
+    }
+    return learned_stats_should_write(now_s, last_write_s, learned_change_ratio(now, baseline)) ? HK_PERSIST : HK_NONE;
 }

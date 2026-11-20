@@ -1,68 +1,56 @@
-#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "boot_policy.h"
 #include "housekeeping.h"
 #include "learned_stats.h"
 #include "scale_task.h"
 
-#define HK_COPY_TRIES 3
+#define HK_LOADED_POLL_MS 500
 
 static const char *TAG = "housekeeping";
 static cal_t s_work;
-static cal_t s_persisted;
+static cal_t s_base;
 
 static uint32_t now_s(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000000);
 }
 
-static bool snapshot_cal(void)
-{
-    for (int i = 0; i < HK_COPY_TRIES; i++) {
-        const cal_t *live = scale_task_cal();
-        uint32_t seq = live->seq;
-        memcpy(&s_work, live, sizeof(s_work));
-        if (s_work.seq == seq && live->seq == seq) {
-            return true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    return false;
-}
-
 static void housekeeping_task(void *arg)
 {
     (void)arg;
-    uint32_t last_write_s = now_s();
-    if (snapshot_cal()) {
-        memcpy(&s_persisted, &s_work, sizeof(s_persisted));
-    } else {
-        ESP_LOGW(TAG, "initial calibration snapshot unstable");
+    while (scale_task_cal_copy(&s_base) != ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(HK_LOADED_POLL_MS));
     }
+    uint32_t last_seen_seq = s_base.seq;
+    uint32_t last_write_s = now_s();
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(HOUSEKEEPING_PERIOD_MS));
-        if (!snapshot_cal()) {
+        if (scale_task_cal_copy(&s_work) != ESP_OK) {
             continue;
         }
-        float ratio = learned_change_ratio(&s_work, &s_persisted);
         uint32_t t = now_s();
-        if (!learned_stats_should_write(t, last_write_s, ratio)) {
+        hk_action_t act = learned_stats_decide(&s_work, &s_base, last_seen_seq, t, last_write_s);
+        if (act == HK_REBASELINE) {
+            s_base = s_work;
+            last_seen_seq = s_work.seq;
             continue;
         }
-        if (scale_task_cal()->seq != s_work.seq) {
+        if (act != HK_PERSIST) {
             continue;
         }
-        esp_err_t e = scale_task_apply_cal(&s_work);
+        last_write_s = t;
+        esp_err_t e = scale_task_persist_live();
         if (e != ESP_OK) {
             ESP_LOGE(TAG, "learned stats save failed: %s", esp_err_to_name(e));
             continue;
         }
-        memcpy(&s_persisted, &s_work, sizeof(s_persisted));
-        last_write_s = t;
-        ESP_LOGI(TAG, "learned stats persisted, change %.3f", (double)ratio);
+        if (scale_task_cal_copy(&s_base) == ESP_OK) {
+            last_seen_seq = s_base.seq;
+        }
+        ESP_LOGI(TAG, "learned stats persisted, stack free min %u B",
+                 (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
     }
 }
 
