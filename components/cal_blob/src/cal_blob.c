@@ -83,19 +83,36 @@ static float rf(rd_t *r)
     return f;
 }
 
-size_t cal_blob_encode(const cal_t *c, uint8_t *out, size_t cap)
+static bool cal_valid(const cal_t *c)
 {
-    if (!c || !out || cap < CAL_BLOB_SIZE) {
-        return 0;
-    }
-    if (c->npoints > CAL_MAX_POINTS || c->polarity_neg > 1 || c->imported_unverified > 1 ||
+    if (c->polarity_neg > 1 || c->imported_unverified > 1 || c->npoints > CAL_MAX_POINTS ||
         (c->model != CAL_MODEL_LINE && c->model != CAL_MODEL_PIECEWISE)) {
-        return 0;
+        return false;
+    }
+    if (!isfinite(c->default_factor) || !(c->default_factor > 0.0f)) {
+        return false;
+    }
+    if (!isfinite(c->noise_counts) || !isfinite(c->settle_ms_p90) || !isfinite(c->zero_return_counts)) {
+        return false;
     }
     for (int i = 0; i < CAL_MAX_POINTS; i++) {
-        if (c->points[i].ntests > CAL_TESTS_PER_POINT) {
-            return 0;
+        const cal_point_t *p = &c->points[i];
+        if (p->ntests > CAL_TESTS_PER_POINT || !isfinite(p->kg)) {
+            return false;
         }
+        for (int j = 0; j < CAL_TESTS_PER_POINT; j++) {
+            if (!isfinite(p->tests[j].counts) || !isfinite(p->tests[j].sd)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+size_t cal_blob_encode(const cal_t *c, uint8_t *out, size_t cap)
+{
+    if (!c || !out || cap < CAL_BLOB_SIZE || !cal_valid(c)) {
+        return 0;
     }
     wr_t w = { out };
     w32(&w, CAL_BLOB_MAGIC);
@@ -125,9 +142,9 @@ size_t cal_blob_encode(const cal_t *c, uint8_t *out, size_t cap)
     return CAL_BLOB_SIZE;
 }
 
-bool cal_blob_decode(const uint8_t *in, size_t len, cal_t *out)
+static bool decode_raw(const uint8_t *in, size_t len, cal_t *out)
 {
-    if (!in || !out || len != CAL_BLOB_SIZE) {
+    if (!in || len != CAL_BLOB_SIZE) {
         return false;
     }
     rd_t r = { in };
@@ -138,43 +155,41 @@ bool cal_blob_decode(const uint8_t *in, size_t len, cal_t *out)
     if (r32(&cr) != cal_blob_crc32(in, CAL_BLOB_SIZE - 4)) {
         return false;
     }
-    cal_t t;
-    memset(&t, 0, sizeof(t));
-    t.polarity_neg = r8(&r);
-    t.npoints = r8(&r);
-    t.imported_unverified = r8(&r);
+    memset(out, 0, sizeof(*out));
+    out->polarity_neg = r8(&r);
+    out->npoints = r8(&r);
+    out->imported_unverified = r8(&r);
     uint8_t model = r8(&r);
-    if (t.polarity_neg > 1 || t.imported_unverified > 1 || t.npoints > CAL_MAX_POINTS ||
-        (model != CAL_MODEL_LINE && model != CAL_MODEL_PIECEWISE)) {
+    if (model != CAL_MODEL_LINE && model != CAL_MODEL_PIECEWISE) {
         return false;
     }
-    t.model = (cal_model_kind_t)model;
-    t.default_factor = rf(&r);
-    if (!isfinite(t.default_factor) || !(t.default_factor > 0.0f)) {
-        return false;
-    }
-    t.seq = r32(&r);
+    out->model = (cal_model_kind_t)model;
+    out->default_factor = rf(&r);
+    out->seq = r32(&r);
     for (int i = 0; i < CAL_MAX_POINTS; i++) {
-        cal_point_t *p = &t.points[i];
+        cal_point_t *p = &out->points[i];
         p->kg = rf(&r);
         p->ntests = r8(&r);
-        if (p->ntests > CAL_TESTS_PER_POINT || !isfinite(p->kg)) {
-            return false;
-        }
         for (int j = 0; j < CAL_TESTS_PER_POINT; j++) {
             p->tests[j].counts = rf(&r);
             p->tests[j].sd = rf(&r);
             p->tests[j].n = r16(&r);
             p->tests[j].seq = r32(&r);
-            if (!isfinite(p->tests[j].counts) || !isfinite(p->tests[j].sd)) {
-                return false;
-            }
         }
     }
-    t.noise_counts = rf(&r);
-    t.settle_ms_p90 = rf(&r);
-    t.zero_return_counts = rf(&r);
-    if (!isfinite(t.noise_counts) || !isfinite(t.settle_ms_p90) || !isfinite(t.zero_return_counts)) {
+    out->noise_counts = rf(&r);
+    out->settle_ms_p90 = rf(&r);
+    out->zero_return_counts = rf(&r);
+    return cal_valid(out);
+}
+
+bool cal_blob_decode(const uint8_t *in, size_t len, cal_t *out)
+{
+    if (!out) {
+        return false;
+    }
+    cal_t t;
+    if (!decode_raw(in, len, &t)) {
         return false;
     }
     memcpy(out, &t, sizeof(t));
@@ -199,7 +214,7 @@ static bool read_slot(const kv_t *kv, int s, cal_t *out)
     if (kv->read(kv->ctx, slot_key(s), buf, &len) != 0) {
         return false;
     }
-    return cal_blob_decode(buf, len, out);
+    return decode_raw(buf, len, out);
 }
 
 static int read_pointer(const kv_t *kv)
@@ -224,31 +239,55 @@ static int write_pointer(const kv_t *kv, int s)
     return kv->write(kv->ctx, KEY_PTR, &b, 1) == 0 ? 0 : -1;
 }
 
-static void resolve(const kv_t *kv, store_view_t *v)
+static int pick_active(int ptr, const bool valid[2], const uint32_t seq[2])
+{
+    if (ptr >= 0 && valid[ptr]) {
+        return ptr;
+    }
+    if (valid[0] && valid[1]) {
+        return (seq[1] > seq[0]) ? 1 : 0;
+    }
+    if (valid[0]) {
+        return 0;
+    }
+    if (valid[1]) {
+        return 1;
+    }
+    return -1;
+}
+
+static void resolve(const kv_t *kv, store_view_t *v, cal_t *scratch)
+{
+    for (int s = 0; s < 2; s++) {
+        v->valid[s] = read_slot(kv, s, scratch);
+        v->seq[s] = v->valid[s] ? scratch->seq : 0;
+    }
+    v->active = pick_active(read_pointer(kv), v->valid, v->seq);
+}
+
+__attribute__((noinline)) static void resolve_local(const kv_t *kv, store_view_t *v)
 {
     cal_t scratch;
-    for (int s = 0; s < 2; s++) {
-        v->valid[s] = read_slot(kv, s, &scratch);
-        v->seq[s] = v->valid[s] ? scratch.seq : 0;
+    resolve(kv, v, &scratch);
+}
+
+__attribute__((noinline)) static int commit(const kv_t *kv, const cal_t *c, int target)
+{
+    uint8_t buf[CAL_BLOB_SIZE];
+    size_t n = cal_blob_encode(c, buf, sizeof(buf));
+    if (n == 0) {
+        return -1;
     }
-    int ptr = read_pointer(kv);
-    if (ptr >= 0 && v->valid[ptr]) {
-        v->active = ptr;
-    } else if (v->valid[0] && v->valid[1]) {
-        v->active = (v->seq[1] > v->seq[0]) ? 1 : 0;
-    } else if (v->valid[0]) {
-        v->active = 0;
-    } else if (v->valid[1]) {
-        v->active = 1;
-    } else {
-        v->active = -1;
+    if (kv->write(kv->ctx, slot_key(target), buf, n) != 0) {
+        return -1;
     }
+    return write_pointer(kv, target);
 }
 
 int cal_store_save(const kv_t *kv, cal_t *c)
 {
     store_view_t v;
-    resolve(kv, &v);
+    resolve_local(kv, &v);
     int target = (v.active == 0) ? 1 : 0;
     uint32_t top = c->seq;
     for (int s = 0; s < 2; s++) {
@@ -261,39 +300,52 @@ int cal_store_save(const kv_t *kv, cal_t *c)
     }
     uint32_t old_seq = c->seq;
     c->seq = top + 1;
-    uint8_t buf[CAL_BLOB_SIZE];
-    size_t n = cal_blob_encode(c, buf, sizeof(buf));
-    if (n == 0 || kv->write(kv->ctx, slot_key(target), buf, n) != 0 || write_pointer(kv, target) != 0) {
+    if (commit(kv, c, target) != 0) {
         c->seq = old_seq;
         return -1;
     }
     return 0;
 }
 
+static cal_src_t src_of(int s)
+{
+    return s == 0 ? CAL_SRC_SLOT_A : CAL_SRC_SLOT_B;
+}
+
 cal_src_t cal_store_load(const kv_t *kv, cal_t *c)
 {
-    store_view_t v;
-    resolve(kv, &v);
-    if (v.active < 0 || !read_slot(kv, v.active, c)) {
+    int ptr = read_pointer(kv);
+    if (ptr >= 0 && read_slot(kv, ptr, c)) {
+        return src_of(ptr);
+    }
+    bool valid[2];
+    uint32_t seq[2];
+    for (int s = 0; s < 2; s++) {
+        valid[s] = read_slot(kv, s, c);
+        seq[s] = valid[s] ? c->seq : 0;
+    }
+    int active = pick_active(-1, valid, seq);
+    if (active < 0) {
         cal_init_default(c);
         return CAL_SRC_DEFAULT;
     }
-    return v.active == 0 ? CAL_SRC_SLOT_A : CAL_SRC_SLOT_B;
+    if (active == 0 && !read_slot(kv, 0, c)) {
+        cal_init_default(c);
+        return CAL_SRC_DEFAULT;
+    }
+    return src_of(active);
 }
 
 bool cal_store_restore_previous(const kv_t *kv, cal_t *c)
 {
+    cal_t prev;
     store_view_t v;
-    resolve(kv, &v);
+    resolve(kv, &v, &prev);
     if (v.active < 0) {
         return false;
     }
     int other = 1 - v.active;
-    if (!v.valid[other]) {
-        return false;
-    }
-    cal_t prev;
-    if (!read_slot(kv, other, &prev) || write_pointer(kv, other) != 0) {
+    if (!v.valid[other] || !read_slot(kv, other, &prev) || write_pointer(kv, other) != 0) {
         return false;
     }
     *c = prev;

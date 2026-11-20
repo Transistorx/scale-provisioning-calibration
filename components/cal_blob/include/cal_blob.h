@@ -23,3 +23,15 @@ bool cal_blob_decode(const uint8_t *in, size_t len, cal_t *out);
 int cal_store_save(const kv_t *kv, cal_t *c);
 cal_src_t cal_store_load(const kv_t *kv, cal_t *c);
 bool cal_store_restore_previous(const kv_t *kv, cal_t *c);
+
+/*
+ * Worst-case stack per call, excluding the caller's own cal_t and kv backend.
+ * B = CAL_BLOB_SIZE = 1196 bytes, C = sizeof(cal_t) = 1372 bytes, F = frame
+ * and register spill allowance, taken as 256 bytes in total for the call chain.
+ * cal_blob_crc32, cal_blob_encode:   F                = about 0.3 KB
+ * cal_blob_decode:                   C + F            = 1628 B, about 1.7 KB (temporary cal_t)
+ * cal_store_load:                    B + F            = 1452 B, about 1.5 KB (decodes into *c)
+ * cal_store_save:   max(C + B, B) + F = 2568 + 256    = 2824 B, about 2.8 KB
+ * cal_store_restore_previous:        C + B + F        = 2568 + 256 = 2824 B, about 2.8 KB
+ * Size a task that calls the store for at least 4 KB plus its own frames and the kv backend.
+ */

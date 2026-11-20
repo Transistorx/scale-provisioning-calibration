@@ -3,9 +3,22 @@
 #include "unity.h"
 #include "cal_blob.h"
 
+#include <stddef.h>
 _Static_assert(sizeof(cal_test_t) == 16, "cal_test_t changed: update cal_blob codec and tests");
 _Static_assert(sizeof(cal_point_t) == 168, "cal_point_t changed: update cal_blob codec and tests");
 _Static_assert(sizeof(cal_t) == 1372, "cal_t changed: update cal_blob codec and tests");
+_Static_assert(offsetof(cal_test_t, counts) == 0 && offsetof(cal_test_t, sd) == 4 &&
+               offsetof(cal_test_t, n) == 8 && offsetof(cal_test_t, seq) == 12,
+               "cal_test_t layout changed: update cal_blob codec and tests");
+_Static_assert(offsetof(cal_point_t, kg) == 0 && offsetof(cal_point_t, ntests) == 4 &&
+               offsetof(cal_point_t, tests) == 8,
+               "cal_point_t layout changed: update cal_blob codec and tests");
+_Static_assert(offsetof(cal_t, polarity_neg) == 0 && offsetof(cal_t, npoints) == 1 &&
+               offsetof(cal_t, imported_unverified) == 2 && offsetof(cal_t, model) == 4 &&
+               offsetof(cal_t, default_factor) == 8 && offsetof(cal_t, seq) == 12 &&
+               offsetof(cal_t, points) == 16 && offsetof(cal_t, noise_counts) == 1360 &&
+               offsetof(cal_t, settle_ms_p90) == 1364 && offsetof(cal_t, zero_return_counts) == 1368,
+               "cal_t layout changed: update cal_blob codec and tests");
 
 #define OFF_POLARITY 8
 #define OFF_NPOINTS 9
@@ -21,9 +34,8 @@ static kv_ram_t g_ram;
 static kv_t g_kv;
 static uint8_t g_buf[CAL_BLOB_SIZE + 16];
 
-static void full_cal(cal_t *c, float salt, uint32_t seq)
+static void fill_fields(cal_t *c, float salt, uint32_t seq)
 {
-    memset(c, 0, sizeof(*c));
     c->polarity_neg = 1;
     c->npoints = CAL_MAX_POINTS;
     c->imported_unverified = 1;
@@ -44,6 +56,12 @@ static void full_cal(cal_t *c, float salt, uint32_t seq)
             p->tests[j].seq = 70000u + (uint32_t)(i * 1000 + j);
         }
     }
+}
+
+static void full_cal(cal_t *c, float salt, uint32_t seq)
+{
+    memset(c, 0, sizeof(*c));
+    fill_fields(c, salt, seq);
 }
 
 static void fix_crc(uint8_t *b)
@@ -100,6 +118,46 @@ TEST_CASE("test_roundtrip_preserves_every_field", "[cal_blob]")
     n = cal_blob_encode(&a, g_buf, sizeof(g_buf));
     TEST_ASSERT_TRUE(cal_blob_decode(g_buf, n, &b));
     assert_cal_equal(&a, &b);
+}
+
+static bool is_padding(size_t off)
+{
+    if (off == 3) {
+        return true;
+    }
+    size_t base = offsetof(cal_t, points);
+    if (off < base || off >= base + CAL_MAX_POINTS * sizeof(cal_point_t)) {
+        return false;
+    }
+    size_t in_point = (off - base) % sizeof(cal_point_t);
+    if (in_point >= 5 && in_point <= 7) {
+        return true;
+    }
+    if (in_point < offsetof(cal_point_t, tests)) {
+        return false;
+    }
+    size_t in_test = (in_point - offsetof(cal_point_t, tests)) % sizeof(cal_test_t);
+    return in_test == 10 || in_test == 11;
+}
+
+TEST_CASE("test_roundtrip_pattern_filled_source_matches_outside_padding", "[cal_blob]")
+{
+    static cal_t a, b;
+    memset(&a, 0x5A, sizeof(a));
+    fill_fields(&a, 3.0f, 77);
+    size_t n = cal_blob_encode(&a, g_buf, sizeof(g_buf));
+    TEST_ASSERT_EQUAL_UINT32(CAL_BLOB_SIZE, n);
+    memset(&b, 0xC3, sizeof(b));
+    TEST_ASSERT_TRUE(cal_blob_decode(g_buf, n, &b));
+    const uint8_t *pa = (const uint8_t *)&a;
+    const uint8_t *pb = (const uint8_t *)&b;
+    for (size_t i = 0; i < sizeof(cal_t); i++) {
+        if (is_padding(i)) {
+            TEST_ASSERT_EQUAL_HEX8_MESSAGE(0, pb[i], "padding not zero");
+        } else {
+            TEST_ASSERT_EQUAL_HEX8_MESSAGE(pa[i], pb[i], "byte outside padding differs: field not in codec");
+        }
+    }
 }
 
 TEST_CASE("test_encode_rejects_small_buffer_and_bad_counts", "[cal_blob]")
@@ -438,4 +496,50 @@ TEST_CASE("test_restore_previous_pointer_write_failure_keeps_active", "[cal_blob
     kv_ram_clear_fault(&g_ram);
     TEST_ASSERT_EQUAL(CAL_SRC_SLOT_B, cal_store_load(&g_kv, &l));
     TEST_ASSERT_EQUAL_FLOAT(0.2f, l.default_factor);
+}
+
+static void save_rejected_case(int which)
+{
+    static cal_t c, l;
+    reset_store();
+    full_cal(&c, 0.0f, 0);
+    c.default_factor = 0.1f;
+    TEST_ASSERT_EQUAL(0, cal_store_save(&g_kv, &c));
+    c.default_factor = 0.2f;
+    TEST_ASSERT_EQUAL(0, cal_store_save(&g_kv, &c));
+    uint32_t seq = c.seq;
+    int writes = kv_ram_write_count(&g_ram);
+    switch (which) {
+    case 0: c.noise_counts = NAN; break;
+    case 1: c.settle_ms_p90 = INFINITY; break;
+    case 2: c.zero_return_counts = NAN; break;
+    case 3: c.default_factor = 0.0f; break;
+    case 4: c.default_factor = -2.0f; break;
+    case 5: c.points[4].kg = NAN; break;
+    default: c.points[7].tests[9].sd = INFINITY; break;
+    }
+    TEST_ASSERT_TRUE(cal_store_save(&g_kv, &c) < 0);
+    TEST_ASSERT_EQUAL_UINT32(seq, c.seq);
+    TEST_ASSERT_EQUAL(writes, kv_ram_write_count(&g_ram));
+    TEST_ASSERT_EQUAL(CAL_SRC_SLOT_B, cal_store_load(&g_kv, &l));
+    TEST_ASSERT_EQUAL_FLOAT(0.2f, l.default_factor);
+    TEST_ASSERT_EQUAL_UINT32(seq, l.seq);
+}
+
+TEST_CASE("test_save_of_invalid_calibration_fails_and_keeps_previous", "[cal_blob]")
+{
+    for (int i = 0; i < 7; i++) {
+        save_rejected_case(i);
+    }
+}
+
+TEST_CASE("test_encode_and_decode_agree_on_invalid_floats", "[cal_blob]")
+{
+    static cal_t c;
+    full_cal(&c, 0.0f, 1);
+    c.noise_counts = NAN;
+    TEST_ASSERT_EQUAL_UINT32(0, cal_blob_encode(&c, g_buf, sizeof(g_buf)));
+    full_cal(&c, 0.0f, 1);
+    c.default_factor = 0.0f;
+    TEST_ASSERT_EQUAL_UINT32(0, cal_blob_encode(&c, g_buf, sizeof(g_buf)));
 }
