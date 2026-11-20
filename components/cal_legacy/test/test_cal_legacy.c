@@ -104,7 +104,7 @@ TEST_CASE("test_combo_valid_blob_imports_points_and_trim", "[cal_legacy]")
         TEST_ASSERT_EQUAL_UINT8(1, c.points[i].ntests);
         TEST_ASSERT_EQUAL_UINT16(1, c.points[i].tests[0].n);
         TEST_ASSERT_TRUE(c.points[i].tests[0].sd > 0.0f);
-        TEST_ASSERT_FLOAT_WITHIN(0.01f, (float)k_counts[i + 1] / 1.25f, cal_point_counts(&c.points[i]));
+        TEST_ASSERT_FLOAT_WITHIN(1e-6f * (float)k_counts[i + 1], (float)k_counts[i + 1] / 1.25f, cal_point_counts(&c.points[i]));
     }
     TEST_ASSERT_FLOAT_WITHIN(1e-9f, 1.25f / 200000.0f, c.default_factor);
     const int32_t probe[] = {50000, 100000, 250000, 400000, 700000, 1000000, 1500000};
@@ -465,5 +465,49 @@ TEST_CASE("test_every_successful_import_encodes_and_decodes", "[cal_legacy]")
     build_combo(g, 1, 190000.0f, 0.5f, 8, cn, kn);
     TEST_ASSERT_TRUE(cal_legacy_from_combo(g, sizeof(g), &c));
     TEST_ASSERT_EQUAL_UINT8(7, c.npoints);
+    assert_cal_valid_via_blob(&c);
+}
+
+TEST_CASE("test_imported_point_is_dominated_by_one_real_test", "[cal_legacy]")
+{
+    uint8_t g[CAL_LEGACY_COMBO_SIZE];
+    const int32_t cn[2] = {0, 200000};
+    const float kn[2] = {0, 1.0f};
+    build_combo(g, 1, 190000.0f, 1.0f, 2, cn, kn);
+    TEST_ASSERT_TRUE(cal_legacy_from_combo(g, sizeof(g), &c));
+    TEST_ASSERT_EQUAL_UINT8(1, c.npoints);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, 200000.0f, cal_point_counts(&c.points[0]));
+    cal_test_t t = {.counts = 210000.0f, .sd = 40.0f, .n = 64, .seq = 0};
+    TEST_ASSERT_EQUAL_INT(CAL_OK, cal_add_test(&c, 1.0f, t, false));
+    TEST_ASSERT_EQUAL_UINT8(1, c.npoints);
+    float merged = cal_point_counts(&c.points[0]);
+    TEST_ASSERT_TRUE(fabsf(merged - 210000.0f) < 0.01f * 210000.0f);
+    TEST_ASSERT_TRUE(fabsf(merged - 210000.0f) < 10.0f);
+}
+
+TEST_CASE("test_imported_only_point_reports_large_uncertainty", "[cal_legacy]")
+{
+    uint8_t g[CAL_LEGACY_COMBO_SIZE];
+    const int32_t cn[2] = {0, 200000};
+    const float kn[2] = {0, 1.0f};
+    build_combo(g, 1, 190000.0f, 1.0f, 2, cn, kn);
+    TEST_ASSERT_TRUE(cal_legacy_from_combo(g, sizeof(g), &c));
+    TEST_ASSERT_TRUE(cal_uncertainty_kg(&c, 1.0f) * 1000.0f > 10.0f);
+    cal_test_t t = {.counts = 210000.0f, .sd = 40.0f, .n = 64, .seq = 0};
+    TEST_ASSERT_EQUAL_INT(CAL_OK, cal_add_test(&c, 1.0f, t, false));
+    TEST_ASSERT_TRUE(cal_uncertainty_kg(&c, 1.0f) * 1000.0f < 1.0f);
+}
+
+TEST_CASE("test_imported_sd_is_floor_or_five_percent_and_never_above_counts", "[cal_legacy]")
+{
+    uint8_t g[CAL_LEGACY_COMBO_SIZE];
+    const int32_t cn[4] = {0, 500, 10000, 400000};
+    const float kn[4] = {0, 0.1f, 0.2f, 2.0f};
+    build_combo(g, 1, 190000.0f, 1.0f, 4, cn, kn);
+    TEST_ASSERT_TRUE(cal_legacy_from_combo(g, sizeof(g), &c));
+    TEST_ASSERT_EQUAL_UINT8(3, c.npoints);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 500.0f, c.points[0].tests[0].sd);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1000.0f, c.points[1].tests[0].sd);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 20000.0f, c.points[2].tests[0].sd);
     assert_cal_valid_via_blob(&c);
 }

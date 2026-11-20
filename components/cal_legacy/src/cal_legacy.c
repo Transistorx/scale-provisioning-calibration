@@ -11,7 +11,8 @@
 #define LEG_MAX_TRIM 1.5f
 #define LEG_MAX_KG 10.0f
 #define LEG_HANZ_FACTOR 183257.0f
-#define LEG_SD_FLOOR 1.0f
+#define LEG_SD_FLOOR 1000.0f
+#define LEG_SD_FRACTION 0.05f
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -80,7 +81,9 @@ static bool build(bool neg, float factor, float trim, int n, const int32_t *coun
         cal_test_t t;
         memset(&t, 0, sizeof(t));
         t.counts = neg ? -c : c;
-        t.sd = c < LEG_SD_FLOOR ? c : LEG_SD_FLOOR;
+        float sd = c * LEG_SD_FRACTION;
+        sd = sd > LEG_SD_FLOOR ? sd : LEG_SD_FLOOR;
+        t.sd = sd < c ? sd : c;
         t.n = 1;
         if (cal_add_test(&w, kg[i], t, false) != CAL_OK) {
             return false;
