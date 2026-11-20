@@ -85,6 +85,9 @@ static bool build(bool neg, float factor, float trim, int n, const int32_t *coun
         if (cal_add_test(&w, kg[i], t, false) != CAL_OK) {
             return false;
         }
+        if (w.npoints != i) {
+            return false;
+        }
     }
     if (w.npoints > 0) {
         w.model = CAL_MODEL_PIECEWISE;

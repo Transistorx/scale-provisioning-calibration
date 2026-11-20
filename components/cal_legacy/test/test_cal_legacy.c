@@ -342,6 +342,104 @@ TEST_CASE("test_import_hanz_default_trim_when_absent", "[cal_legacy]")
     TEST_ASSERT_FALSE(cal_legacy_import(NULL, NULL, &kv, &c));
 }
 
+TEST_CASE("test_near_equal_kg_points_rejected_combo_and_hanz", "[cal_legacy]")
+{
+    const int32_t cn[3] = {0, 100000, 100100};
+    const float kn[3] = {0.0f, 0.5f, 0.5005f};
+    uint8_t g[CAL_LEGACY_COMBO_SIZE];
+    uint8_t pts[24];
+    build_combo(g, 1, 200000.0f, 1.0f, 3, cn, kn);
+    for (int i = 0; i < 3; i++) {
+        put32(pts + i * 8, (uint32_t)cn[i]);
+        putf(pts + i * 8 + 4, kn[i]);
+    }
+    cal_init_default(&c);
+    before = c;
+    TEST_ASSERT_FALSE(cal_legacy_from_combo(g, sizeof(g), &c));
+    TEST_ASSERT_FALSE(cal_legacy_from_hanz(3, pts, sizeof(pts), 1.0f, &c));
+    TEST_ASSERT_EQUAL_MEMORY(&before, &c, sizeof(c));
+
+    kv_t kv;
+    kv_ram_init(&ram, &kv);
+    int32_t n = 3;
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "config", g, sizeof(g)));
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "n", &n, 4));
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "pts", pts, sizeof(pts)));
+    TEST_ASSERT_FALSE(cal_legacy_import(&kv, &kv, &kv, &c));
+    TEST_ASSERT_EQUAL_MEMORY(&before, &c, sizeof(c));
+
+    float f = -150000.0f;
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "factor", &f, 4));
+    TEST_ASSERT_TRUE(cal_legacy_import(&kv, &kv, &kv, &c));
+    TEST_ASSERT_EQUAL_UINT8(0, c.npoints);
+    TEST_ASSERT_EQUAL_UINT8(1, c.polarity_neg);
+
+    kv_ram_init(&ram, &kv);
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "config", g, sizeof(g)));
+    build_combo(g, 1, 200000.0f, 1.0f, 2, k_counts, k_kg);
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "n", &n, 4));
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "pts", pts, sizeof(pts)));
+    TEST_ASSERT_FALSE(cal_legacy_import(&kv, &kv, &kv, &c));
+    int32_t n2 = 2;
+    uint8_t ok[16] = {0};
+    put32(ok + 8, 100000u);
+    putf(ok + 12, 1.0f);
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "n", &n2, 4));
+    TEST_ASSERT_EQUAL_INT(0, kv.write(kv.ctx, "pts", ok, sizeof(ok)));
+    TEST_ASSERT_TRUE(cal_legacy_import(&kv, &kv, &kv, &c));
+    TEST_ASSERT_EQUAL_UINT8(1, c.npoints);
+}
+
+#define CURVE_TRIM_FOLD_TOL_KG 0.06f
+
+static float legacy_reading(const int32_t *counts, const float *kg, int count, float trim, float x)
+{
+    int i = 1;
+    while (i < count - 1 && x > (float)counts[i]) {
+        i++;
+    }
+    float a_c = (float)counts[i - 1];
+    float v = kg[i - 1] + (x - a_c) * (kg[i] - kg[i - 1]) / ((float)counts[i] - a_c);
+    return v * trim;
+}
+
+TEST_CASE("test_curved_table_matches_legacy_interpolation_with_and_without_trim", "[cal_legacy]")
+{
+    const int32_t cn[5] = {0, 100000, 150000, 300000, 700000};
+    const float kn[5] = {0.0f, 1.0f, 2.0f, 4.0f, 8.0f};
+    const int32_t probe[] = {20000, 100000, 125000, 150000, 200000, 300000, 450000, 700000, 900000};
+    uint8_t g[CAL_LEGACY_COMBO_SIZE];
+    uint8_t pts[40];
+    for (int i = 0; i < 5; i++) {
+        put32(pts + i * 8, (uint32_t)cn[i]);
+        putf(pts + i * 8 + 4, kn[i]);
+    }
+    float max_dev = 0.0f;
+    for (int pass = 0; pass < 2; pass++) {
+        float trim = pass == 0 ? 1.0f : 1.04f;
+        build_combo(g, 1, 123456.0f, trim, 5, cn, kn);
+        for (int src = 0; src < 2; src++) {
+            TEST_ASSERT_TRUE(src == 0 ? cal_legacy_from_combo(g, sizeof(g), &c)
+                                      : cal_legacy_from_hanz(5, pts, sizeof(pts), trim, &c));
+            TEST_ASSERT_EQUAL_UINT8(4, c.npoints);
+            for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
+                float want = legacy_reading(cn, kn, 5, trim, (float)probe[i]);
+                float got = cal_counts_to_kg(&c, (float)probe[i]);
+                float dev = fabsf(got - want);
+                if (pass == 0) {
+                    TEST_ASSERT_FLOAT_WITHIN(want * 1e-5f, want, got);
+                } else {
+                    TEST_ASSERT_TRUE_MESSAGE(dev <= CURVE_TRIM_FOLD_TOL_KG, "trim fold deviation above CURVE_TRIM_FOLD_TOL_KG");
+                    if (dev > max_dev) {
+                        max_dev = dev;
+                    }
+                }
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(max_dev > 0.005f, "non-proportional trim fold should visibly differ from legacy");
+}
+
 TEST_CASE("test_imported_flag_set_and_cleared_after_real_test", "[cal_legacy]")
 {
     TEST_ASSERT_TRUE(cal_legacy_from_combo(k_golden, sizeof(k_golden), &c));
