@@ -186,6 +186,34 @@ TEST_CASE("test_sanity_flags_1000_typed_for_1_kg", "[cal_model]")
     TEST_ASSERT_FALSE(s.needs_confirm);
 }
 
+TEST_CASE("test_sanity_band_is_20_percent_both_sides", "[cal_model]")
+{
+    cal_t c;
+    cal_init_default(&c);
+    TEST_ASSERT_EQUAL(CAL_OK, cal_add_test(&c, 1.0f, mk(200000.0f, 5.0f, 20), false));
+    TEST_ASSERT_FALSE(cal_sanity(&c, 1.15f, 200000.0f).needs_confirm);
+    TEST_ASSERT_FALSE(cal_sanity(&c, 0.85f, 200000.0f).needs_confirm);
+    TEST_ASSERT_TRUE(cal_sanity(&c, 1.25f, 200000.0f).needs_confirm);
+    TEST_ASSERT_TRUE(cal_sanity(&c, 0.75f, 200000.0f).needs_confirm);
+    TEST_ASSERT_TRUE(cal_sanity(&c, 1.5f, 200000.0f).needs_confirm);
+    TEST_ASSERT_TRUE(cal_sanity(&c, 1.0f, 110000.0f).needs_confirm);
+    TEST_ASSERT_TRUE(cal_sanity(&c, 1.0f, -5000.0f).needs_confirm);
+}
+
+TEST_CASE("test_quality_piecewise_on_curved_data_shows_curvature", "[cal_model]")
+{
+    cal_t c;
+    cal_init_default(&c);
+    const float kg[] = { 1.0f, 2.0f, 4.0f, 6.0f, 8.0f };
+    const float counts[] = { 200000.0f, 400000.0f, 880000.0f, 1320000.0f, 1760000.0f };
+    add_pts(&c, kg, counts, 5);
+    TEST_ASSERT_EQUAL(CAL_MODEL_PIECEWISE, c.model);
+    cal_quality_t q;
+    cal_quality(&c, &q);
+    TEST_ASSERT_NOT_EQUAL(CAL_Q_PASS, q.grade);
+    TEST_ASSERT_TRUE(fabsf(q.residual_g[0]) > 1.0f || fabsf(q.residual_g[4]) > 1.0f);
+}
+
 TEST_CASE("test_sanity_never_flags_with_no_real_points", "[cal_model]")
 {
     cal_t c;

@@ -9,7 +9,7 @@
 #define CAL_OUTLIER_SIGMA 4.0f
 #define CAL_PIECEWISE_GAIN 0.7f
 #define CAL_LOO_FLOOR_KG2 1e-6f
-#define CAL_SANITY_RATIO 2.0f
+#define CAL_SANITY_BAND 0.2f
 
 void cal_init_default(cal_t *c)
 {
@@ -258,10 +258,18 @@ void cal_quality(const cal_t *c, cal_quality_t *q)
 {
     memset(q, 0, sizeof(*q));
     q->grade = CAL_Q_PASS;
+    float sxy = 0.0f;
+    float sxx = 0.0f;
+    for (uint8_t i = 0; i < c->npoints; i++) {
+        float m = cal_point_counts(&c->points[i]);
+        sxy += m * c->points[i].kg;
+        sxx += m * m;
+    }
+    float slope = sxx > 0.0f ? sxy / sxx : c->default_factor;
     for (uint8_t i = 0; i < c->npoints; i++) {
         const cal_point_t *p = &c->points[i];
         float u_g = point_uncertainty_kg(p) * 1000.0f;
-        float res_g = (cal_counts_to_kg(c, c->polarity_neg ? -cal_point_counts(p) : cal_point_counts(p)) - p->kg) * 1000.0f;
+        float res_g = (cal_point_counts(p) * slope - p->kg) * 1000.0f;
         q->residual_g[i] = res_g;
         q->uncertainty_g[i] = u_g;
         float r = fabsf(res_g);
@@ -280,7 +288,7 @@ cal_sanity_t cal_sanity(const cal_t *c, float known_kg, float net_counts)
     s.needs_confirm = false;
     if (c->npoints > 0) {
         float p = s.predicted_kg;
-        s.needs_confirm = !(p > 0.0f) || known_kg > CAL_SANITY_RATIO * p || known_kg < p / CAL_SANITY_RATIO;
+        s.needs_confirm = !(p > 0.0f) || fabsf(known_kg - p) > CAL_SANITY_BAND * p;
     }
     return s;
 }
