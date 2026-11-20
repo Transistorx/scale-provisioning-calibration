@@ -265,6 +265,29 @@ esp_err_t scale_task_apply_cal(const cal_t *c)
     return ESP_OK;
 }
 
+esp_err_t scale_task_install_cal(const cal_t *c)
+{
+    if (!c) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_started) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(STATE_LOCK_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    memcpy(&s_cal, c, sizeof(s_cal));
+    scale_core_reset_filters(&s_core);
+    xSemaphoreGive(s_state_mutex);
+    ESP_LOGI(TAG, "calibration installed without saving, seq=%u", (unsigned)s_cal.seq);
+    return ESP_OK;
+}
+
+int32_t scale_task_zero_raw(void)
+{
+    return s_zero_cache;
+}
+
 bool scale_task_latest(scale_reading_t *r, uint32_t *age_ms)
 {
     if (!s_queue || !r) {

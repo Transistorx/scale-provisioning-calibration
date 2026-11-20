@@ -25,3 +25,11 @@ typedef struct {
 
 esp_err_t prov_page_send(httpd_req_t *req, const prov_page_data_t *d);
 esp_err_t prov_page_send_saved(httpd_req_t *req);
+
+#include "prov_cal.h"
+
+esp_err_t prov_cal_register(httpd_handle_t server);
+bool prov_cal_worker_submit(prov_job_kind_t kind, float kg, bool confirm);
+void prov_cal_worker_job(prov_job_t *out);
+size_t prov_cal_worker_cal_json(char *buf, size_t cap);
+float prov_cal_worker_noise_g(void);

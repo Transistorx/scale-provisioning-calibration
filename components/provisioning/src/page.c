@@ -27,6 +27,18 @@ static const char PAGE_HEAD[] =
     ".btn{display:block;width:100%;padding:12px;margin-top:14px;border:0;border-radius:8px;background:#1f7a4d;color:#fff;font-size:16px}"
     ".lnk{font-size:14px;color:#1f7a4d;text-decoration:none}"
     ".hint{font-size:12px;color:#6b7a72;margin-top:4px}"
+    ".big{font-size:44px;font-weight:700;text-align:center;margin:6px 0 2px;font-variant-numeric:tabular-nums}"
+    ".sub{font-size:13px;text-align:center;color:#4a5a52;min-height:18px}"
+    ".bar{height:10px;background:#e3e8e5;border-radius:6px;margin:10px 0;overflow:hidden}"
+    ".bar>div{height:100%;width:0;background:#1f7a4d;transition:width .3s}"
+    ".msg{font-size:14px;min-height:20px;padding:8px 10px;border-radius:8px;background:#eef3f0;margin:8px 0}"
+    ".msg.fail{background:#fde8e6;color:#8a1f12}.msg.done{background:#e2f3ea;color:#14522f}.msg.ask{background:#fff3d6;color:#6b4a00}"
+    ".banner{font-size:13px;background:#fff3d6;color:#6b4a00;border-radius:8px;padding:8px 10px;margin:8px 0}"
+    ".grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid .btn{margin-top:8px;padding:12px 6px;font-size:15px}"
+    ".btn.alt{background:#4a5a52}.btn.warn{background:#b3261e}.btn:disabled{opacity:.45}"
+    "input[type=text].num{font-size:20px;text-align:center}"
+    "table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{padding:6px 4px;text-align:right;border-bottom:1px solid #eceff0}"
+    "th:first-child,td:first-child{text-align:left}"
     "</style></head><body><div class=\"card\"><h1>RecyScale setup</h1>"
     "<div class=\"tabs\"><button id=\"t1\" class=\"on\" type=\"button\">Wi-Fi</button>"
     "<button id=\"t2\" type=\"button\">Calibration</button></div>"
@@ -44,7 +56,23 @@ static const char PAGE_HEAD[] =
     "<input type=\"password\" id=\"dk\" name=\"device_key\" maxlength=\"128\" autocomplete=\"new-password\">"
     "<div class=\"hint\">Saved as Wi-Fi slot 2. Slot 1 is never changed. The device key is never shown again.</div>"
     "<button class=\"btn\" type=\"submit\">Save</button></form></div>"
-    "<div id=\"p2\" class=\"pane\"><p>Calibration - coming next</p></div></div>";
+    "<div id=\"p2\" class=\"pane\">"
+    "<div class=\"big\" id=\"wv\">--</div><div class=\"sub\" id=\"ws\"></div>"
+    "<div class=\"bar\"><div id=\"pb\"></div></div><div class=\"msg\" id=\"cm\"></div>"
+    "<div id=\"imp\" class=\"banner\" style=\"display:none\">Imported - verify with a known weight</div>"
+    "<label for=\"kg\">Known weight (kg)</label>"
+    "<input type=\"text\" class=\"num\" id=\"kg\" inputmode=\"decimal\" autocomplete=\"off\" placeholder=\"1.000\">"
+    "<div class=\"hint\" id=\"sg\"></div>"
+    "<button class=\"btn\" id=\"bcal\" type=\"button\">Calibrate</button>"
+    "<button class=\"btn warn\" id=\"bok\" type=\"button\" style=\"display:none\">Confirm and save</button>"
+    "<div class=\"grid\"><button class=\"btn alt\" id=\"btare\" type=\"button\">Tare</button>"
+    "<button class=\"btn alt\" id=\"bver\" type=\"button\">Verify</button>"
+    "<button class=\"btn alt\" id=\"bres\" type=\"button\">Restore previous</button>"
+    "<button class=\"btn warn\" id=\"brst\" type=\"button\">Reset</button></div>"
+    "<div class=\"hint\">Put the weight on the scale first, then type its weight and press Calibrate. "
+    "This page is open to anyone who joins this network.</div>"
+    "<b style=\"display:block;margin-top:14px\">Calibration</b><div class=\"hint\" id=\"cs\"></div>"
+    "<table id=\"ct\"></table></div></div>";
 
 static const char PAGE_DATA_OPEN[] = "<script>var D={";
 
@@ -71,8 +99,51 @@ static const char PAGE_TAIL[] =
     "r.firstChild.className='n';if(!n[2])r.appendChild(lock());r.appendChild(bars(n[1]));"
     "r.onclick=function(){$('ssid').value=n[0];var l=L.children;for(var i=0;i<l.length;i++)l[i].className='net';r.className='net sel';$('pw').focus()};"
     "L.appendChild(r)});"
-    "$('show').onchange=function(){$('pw').type=this.checked?'text':'password'};"
-    "</script></div></body></html>";
+    "$('show').onchange=function(){$('pw').type=this.checked?'text':'password'};";
+
+static const char PAGE_CAL_JS[] =
+    "function api(m,u,b,cb){var x=new XMLHttpRequest();x.open(m,u);x.timeout=8000;"
+    "if(b!==null)x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');"
+    "x.onload=function(){var j=null;try{j=JSON.parse(x.responseText)}catch(e){}cb(x.status,j)};"
+    "x.onerror=x.ontimeout=function(){cb(0,null)};x.send(b)}"
+    "function num(v,d){return typeof v==='number'?v.toFixed(d):'--'}"
+    "function kgv(){return encodeURIComponent($('kg').value.trim())}"
+    "var RUN={settling:1,measuring:1,busy:1,remove:1,place:1},last='idle';"
+    "function setMsg(t,c){var m=$('cm');m.textContent=t;m.className='msg'+(c?' '+c:'')}"
+    "function lockUi(on){['bcal','btare','bver','bres','brst','bok'].forEach(function(i){$(i).disabled=on})}"
+    "function pollW(){api('GET','/api/weight',null,function(s,j){"
+    "if(s==200&&j){var st=j.state,run=!!RUN[st];"
+    "var v=j.kg!==null?j.kg:(run?j.live:null);$('wv').textContent=v!==null?num(v,3)+' kg':'--';"
+    "$('ws').textContent='Status: '+j.status+(j.stable?' (stable)':'')+' | noise '+num(j.noise_g,2)+' g';"
+    "$('pb').style.width=Math.round(j.progress*100)+'%';"
+    "var c=st=='fail'?'fail':st=='done'?'done':st=='needs_confirm'?'ask':'';"
+    "if(st!='idle')setMsg((run?st+': ':'')+j.msg,c);"
+    "lockUi(run);$('bok').style.display=st=='needs_confirm'?'block':'none';"
+    "if(st!=last){last=st;if(st=='done'||st=='fail'||st=='needs_confirm')loadCal()}}"
+    "else if(s===0){$('ws').textContent='No connection to the scale'}"
+    "setTimeout(pollW,500)})}"
+    "function loadCal(){api('GET','/api/cal',null,function(s,j){if(s!=200||!j)return;"
+    "$('imp').style.display=j.imported_unverified?'block':'none';"
+    "var t=$('ct');while(t.firstChild)t.removeChild(t.firstChild);"
+    "var h=document.createElement('tr');['kg','tests','+/- g','counts/kg','resid g'].forEach(function(x){h.appendChild(tx('th',x))});t.appendChild(h);"
+    "j.points.forEach(function(p){var r=document.createElement('tr');"
+    "[num(p.kg,3),String(p.tests),num(p.u_g,2),num(p.cpk,0),p.resid_g===null?'--':num(p.resid_g,2)].forEach(function(x){r.appendChild(tx('td',x))});t.appendChild(r)});"
+    "var q=j.npoints+' of '+j.max_points+' points, model '+j.model+', quality '+j.grade+', noise '+num(j.noise_g,2)+' g, resolution '+num(j.g_per_count,4)+' g/count';"
+    "if(j.full)q+='. Table full';$('cs').textContent=q;"
+    "$('sg').textContent=j.suggest_kg!==null?'Suggested next weight: '+num(j.suggest_kg,3)+' kg':''})}"
+    "function post(u,b){setMsg('Starting...','');api('POST',u,b,function(s,j){"
+    "if(s==202){last='idle';return}"
+    "if(s==409)setMsg('Another job is running, wait for it to finish','fail');"
+    "else if(j&&j.error)setMsg(j.error,'fail');else setMsg('Request failed ('+s+')','fail')})}"
+    "$('bcal').onclick=function(){post('/api/calibrate','kg='+kgv()+'&confirm=0')};"
+    "$('bok').onclick=function(){post('/api/calibrate','kg='+kgv()+'&confirm=1')};"
+    "$('btare').onclick=function(){if(confirm('Remove everything from the scale, then tare?'))post('/api/tare','')};"
+    "$('bver').onclick=function(){if(confirm('Verify asks you to remove and replace the weight 3 times. Start?'))post('/api/verify','kg='+kgv())};"
+    "$('bres').onclick=function(){if(confirm('Restore the previous calibration?'))post('/api/restore','')};"
+    "$('brst').onclick=function(){if(confirm('Reset erases the calibration table. Continue?'))post('/api/reset','confirm=1')};"
+    "loadCal();pollW();";
+
+static const char PAGE_END[] = "</script></div></body></html>";
 
 static esp_err_t chunk(httpd_req_t *req, const char *s)
 {
@@ -126,6 +197,12 @@ esp_err_t prov_page_send(httpd_req_t *req, const prov_page_data_t *d)
     }
     if (e == ESP_OK) {
         e = chunk(req, PAGE_TAIL);
+    }
+    if (e == ESP_OK) {
+        e = chunk(req, PAGE_CAL_JS);
+    }
+    if (e == ESP_OK) {
+        e = chunk(req, PAGE_END);
     }
     if (e != ESP_OK) {
         httpd_resp_send_chunk(req, NULL, 0);

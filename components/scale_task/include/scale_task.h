@@ -60,3 +60,14 @@ const cal_t *scale_task_cal(void);
  * installed.
  */
 esp_err_t scale_task_apply_cal(const cal_t *c);
+
+/*
+ * Installs c as the live calibration under the state mutex and clears the scale filters,
+ * WITHOUT saving it. Use only for a calibration that is already persisted (for example
+ * after cal_store_restore_previous). Returns ESP_ERR_INVALID_STATE before the task is started,
+ * ESP_ERR_INVALID_ARG for NULL and ESP_ERR_TIMEOUT when the state mutex cannot be taken.
+ */
+esp_err_t scale_task_install_cal(const cal_t *c);
+
+/* Current zero reference in raw counts. Raw counts minus this value are the net counts. */
+int32_t scale_task_zero_raw(void);

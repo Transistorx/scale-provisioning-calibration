@@ -257,3 +257,72 @@ size_t prov_dns_build_reply(const uint8_t *rx, size_t rx_len, uint8_t *tx, size_
     }
     return need;
 }
+
+#define KNOWN_KG_MAX 10.0
+#define KNOWN_KG_DIGITS 12
+
+bool prov_parse_known_kg(const char *s, float *kg)
+{
+    if (!s || !kg) {
+        return false;
+    }
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        len--;
+    }
+    if (len == 0 || len > KNOWN_KG_DIGITS + 1) {
+        return false;
+    }
+    double whole = 0.0;
+    double frac = 0.0;
+    double scale = 1.0;
+    int digits = 0;
+    bool seen_point = false;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') {
+            digits++;
+            if (seen_point) {
+                scale /= 10.0;
+                frac += (double)(c - '0') * scale;
+            } else {
+                whole = whole * 10.0 + (double)(c - '0');
+            }
+        } else if ((c == '.' || c == ',') && !seen_point) {
+            seen_point = true;
+        } else {
+            return false;
+        }
+    }
+    double v = whole + frac;
+    if (digits == 0 || !(v > 0.0) || v > KNOWN_KG_MAX) {
+        return false;
+    }
+    *kg = (float)v;
+    return true;
+}
+
+bool prov_form_get(const char *body, const char *key, char *out, size_t cap)
+{
+    if (!body || !key || !out || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    const char *p = body;
+    while (*p) {
+        const char *end = strchr(p, '&');
+        size_t seglen = end ? (size_t)(end - p) : strlen(p);
+        if (seglen > klen && memcmp(p, key, klen) == 0 && p[klen] == '=') {
+            return decode_span(out, cap, p + klen + 1, seglen - klen - 1);
+        }
+        p += seglen;
+        if (*p == '&') {
+            p++;
+        }
+    }
+    return false;
+}

@@ -30,6 +30,7 @@
 #define SCAN_RAW_MAX 24
 #define REDIRECT_URL "http://" PROV_AP_IP "/"
 #define NS_NAME "recy"
+#define JOB_POSTPONE_MS 1000
 
 static const char *TAG = "prov";
 
@@ -250,6 +251,11 @@ static esp_err_t h_wifi(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Already saved, restarting");
         return ESP_FAIL;
     }
+    if (prov_cal_worker_busy()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_send(req, "A calibration job is running, wait until it finishes", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
 
     size_t total = 0;
     while (total < req->content_len) {
@@ -396,7 +402,7 @@ static esp_err_t start_services(void)
     }
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 8;
+    cfg.max_uri_handlers = 16;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.lru_purge_enable = true;
     esp_err_t e = httpd_start(&s_http, &cfg);
@@ -404,14 +410,18 @@ static esp_err_t start_services(void)
         s_http = NULL;
         return e;
     }
-    const httpd_uri_t *routes[] = {&URI_ROOT, &URI_SCAN, &URI_STATE, &URI_WIFI, &URI_CATCH};
+    const httpd_uri_t *routes[] = {&URI_ROOT, &URI_SCAN, &URI_STATE, &URI_WIFI};
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         e = httpd_register_uri_handler(s_http, routes[i]);
         if (e != ESP_OK) {
             return e;
         }
     }
-    return ESP_OK;
+    e = prov_cal_register(s_http);
+    if (e != ESP_OK) {
+        return e;
+    }
+    return httpd_register_uri_handler(s_http, &URI_CATCH);
 }
 
 esp_err_t provisioning_run(const char *ap_ssid, uint32_t timeout_ms)
@@ -464,6 +474,11 @@ esp_err_t provisioning_run(const char *ap_ssid, uint32_t timeout_ms)
 
     do_scan();
 
+    esp_err_t we = prov_cal_worker_start();
+    if (we != ESP_OK) {
+        ESP_LOGW(TAG, "calibration worker not started: %s", esp_err_to_name(we));
+    }
+
     e = start_services();
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "http start failed: %s", esp_err_to_name(e));
@@ -472,6 +487,9 @@ esp_err_t provisioning_run(const char *ap_ssid, uint32_t timeout_ms)
     }
 
     EventBits_t bits = xEventGroupWaitBits(s_ev, SAVED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+    while (!(bits & SAVED_BIT) && prov_cal_worker_busy()) {
+        bits = xEventGroupWaitBits(s_ev, SAVED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(JOB_POSTPONE_MS));
+    }
     if (bits & SAVED_BIT) {
         ESP_LOGI(TAG, "saved, restarting");
         vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
