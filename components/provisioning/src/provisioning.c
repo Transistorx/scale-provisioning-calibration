@@ -235,7 +235,6 @@ static esp_err_t h_wifi(httpd_req_t *req)
     char body[BODY_MAX + 1];
     char ssid[PROV_SSID_MAX + 1];
     char pass[PROV_PASS_MAX + 1];
-    char key[WIFI_STORE_DEVICE_KEY_MAX + 1];
     esp_err_t result = ESP_OK;
     kv_t kv;
     int rc = 0;
@@ -278,7 +277,7 @@ static esp_err_t h_wifi(httpd_req_t *req)
     }
     body[total] = '\0';
 
-    bool ok = prov_parse_wifi_form(body, ssid, sizeof(ssid), pass, sizeof(pass), key, sizeof(key));
+    bool ok = prov_parse_wifi_form(body, ssid, sizeof(ssid), pass, sizeof(pass));
     wipe(body, sizeof(body));
     if (!ok) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form: network name 1-32 bytes, password up to 64 bytes");
@@ -295,25 +294,14 @@ static esp_err_t h_wifi(httpd_req_t *req)
         result = ESP_FAIL;
         goto done;
     }
-    if (key[0] != '\0') {
-        rc = wifi_store_set_device_key(&kv, key);
-    }
     kv_nvs_close(&kv);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "device key write failed (%d) after slot 2 was saved", rc);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                            "Wi-Fi network saved, but the device key could not be saved. The device is not restarting, try again");
-        result = ESP_FAIL;
-        goto done;
-    }
 
-    ESP_LOGI(TAG, "saved slot 2 ssid '%s'%s", ssid, key[0] ? " and device key" : "");
+    ESP_LOGI(TAG, "saved slot 2 ssid '%s'", ssid);
     result = prov_page_send_saved(req);
     xEventGroupSetBits(s_ev, SAVED_BIT);
 
 done:
     wipe(pass, sizeof(pass));
-    wipe(key, sizeof(key));
     return result;
 }
 

@@ -24,6 +24,8 @@
 #define NET_ATTEMPT_MS 15000u
 #define NET_RESTART_MS 60000u
 #define NET_STORE_NS "recy"
+/* Shared secret the server checks in X-Device-Key. Hardcoded on purpose, same value as the Arduino sketch. */
+#define NET_DEVICE_KEY "8A25542752313DE3BC750A4AE5CFA3566C57F64CD0FD6AE55581282357A67A31"
 
 #define BIT_ONLINE BIT0
 #define BIT_FAIL BIT1
@@ -45,7 +47,6 @@ static volatile int s_attempt_slot;
 static volatile int s_connected_slot;
 static volatile long s_retry_after;
 static esp_http_client_handle_t s_http;
-static bool s_key_missing_logged;
 static bool s_no_creds_logged;
 
 static uint32_t now_ms(void)
@@ -216,19 +217,6 @@ static bool ensure_http(void)
     if (s_http) {
         return true;
     }
-    char key[WIFI_STORE_DEVICE_KEY_MAX + 1];
-    kv_t kv = kv_nvs_open(NET_STORE_NS);
-    bool have = wifi_store_get_device_key(&kv, key, sizeof(key));
-    kv_nvs_close(&kv);
-    if (!have || key[0] == '\0') {
-        memset(key, 0, sizeof(key));
-        if (!s_key_missing_logged) {
-            ESP_LOGE(TAG, "device key is missing, not posting");
-            s_key_missing_logged = true;
-        }
-        return false;
-    }
-    s_key_missing_logged = false;
     esp_http_client_config_t cfg = {
         .url = NET_SERVER_URL,
         .cert_pem = roots_pem_start,
@@ -240,7 +228,6 @@ static bool ensure_http(void)
     };
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
     if (!h) {
-        memset(key, 0, sizeof(key));
         ESP_LOGE(TAG, "http client init failed");
         return false;
     }
@@ -249,9 +236,8 @@ static bool ensure_http(void)
         e = esp_http_client_set_header(h, "Accept", "application/json");
     }
     if (e == ESP_OK) {
-        e = esp_http_client_set_header(h, "X-Device-Key", key);
+        e = esp_http_client_set_header(h, "X-Device-Key", NET_DEVICE_KEY);
     }
-    memset(key, 0, sizeof(key));
     if (e != ESP_OK) {
         esp_http_client_cleanup(h);
         return false;

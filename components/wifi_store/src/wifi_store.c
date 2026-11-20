@@ -66,29 +66,39 @@ bool wifi_store_get(const kv_t *kv, int slot, wifi_cred_t *out)
     return true;
 }
 
-int wifi_store_set_slot2(const kv_t *kv, const char *ssid, const char *pass)
+static int set_slot(const kv_t *kv, const char *ks, const char *kp, const char *ssid, const char *pass)
 {
     if (!kv || !valid_len(ssid, 1, WIFI_STORE_SSID_MAX) || !valid_len(pass, 0, WIFI_STORE_PASS_MAX)) {
         return ERR_INVALID;
     }
     char old_ssid[WIFI_STORE_SSID_MAX + 1] = "";
     char old_pass[WIFI_STORE_PASS_MAX + 1] = "";
-    if (read_str(kv, WIFI_STORE_KEY_W2_SSID, old_ssid, WIFI_STORE_SSID_MAX) != 0) {
+    if (read_str(kv, ks, old_ssid, WIFI_STORE_SSID_MAX) != 0) {
         old_ssid[0] = '\0';
     }
-    if (read_str(kv, WIFI_STORE_KEY_W2_PASS, old_pass, WIFI_STORE_PASS_MAX) != 0) {
+    if (read_str(kv, kp, old_pass, WIFI_STORE_PASS_MAX) != 0) {
         old_pass[0] = '\0';
     }
-    int rc = write_str(kv, WIFI_STORE_KEY_W2_PASS, pass);
+    int rc = write_str(kv, kp, pass);
     if (rc == 0) {
-        rc = write_str(kv, WIFI_STORE_KEY_W2_SSID, ssid);
+        rc = write_str(kv, ks, ssid);
     }
     if (rc != 0) {
-        write_str(kv, WIFI_STORE_KEY_W2_PASS, old_pass);
-        write_str(kv, WIFI_STORE_KEY_W2_SSID, old_ssid);
+        write_str(kv, kp, old_pass);
+        write_str(kv, ks, old_ssid);
         return rc < 0 ? rc : -1;
     }
     return 0;
+}
+
+int wifi_store_set_slot1(const kv_t *kv, const char *ssid, const char *pass)
+{
+    return set_slot(kv, WIFI_STORE_KEY_W1_SSID, WIFI_STORE_KEY_W1_PASS, ssid, pass);
+}
+
+int wifi_store_set_slot2(const kv_t *kv, const char *ssid, const char *pass)
+{
+    return set_slot(kv, WIFI_STORE_KEY_W2_SSID, WIFI_STORE_KEY_W2_PASS, ssid, pass);
 }
 
 int wifi_store_seed(const kv_t *kv, const char *ssid, const char *pass, const char *device_key)

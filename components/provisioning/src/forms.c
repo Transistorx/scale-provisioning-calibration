@@ -98,21 +98,19 @@ static bool take_field(field_t *f, size_t nf, const char *key, size_t klen, cons
     return true;
 }
 
-bool prov_parse_wifi_form(const char *body, char *ssid, size_t ssid_cap, char *pass, size_t pass_cap, char *device_key, size_t key_cap)
+bool prov_parse_wifi_form(const char *body, char *ssid, size_t ssid_cap, char *pass, size_t pass_cap)
 {
-    if (!ssid || !pass || !device_key || ssid_cap == 0 || pass_cap == 0 || key_cap == 0) {
+    if (!ssid || !pass || ssid_cap == 0 || pass_cap == 0) {
         return false;
     }
     ssid[0] = '\0';
     pass[0] = '\0';
-    device_key[0] = '\0';
     if (!body) {
         return false;
     }
-    field_t f[3] = {
+    field_t f[2] = {
         {"ssid", ssid, ssid_cap, PROV_SSID_MAX, false},
         {"password", pass, pass_cap, PROV_PASS_MAX, false},
-        {"device_key", device_key, key_cap, (size_t)-1, false},
     };
     const char *p = body;
     bool ok = true;
@@ -124,7 +122,7 @@ bool prov_parse_wifi_form(const char *body, char *ssid, size_t ssid_cap, char *p
             size_t klen = eq ? (size_t)(eq - p) : seglen;
             const char *val = eq ? eq + 1 : p + seglen;
             size_t vlen = eq ? seglen - klen - 1 : 0;
-            ok = take_field(f, 3, p, klen, val, vlen);
+            ok = take_field(f, 2, p, klen, val, vlen);
         }
         p += seglen;
         if (*p == '&') {
@@ -134,7 +132,6 @@ bool prov_parse_wifi_form(const char *body, char *ssid, size_t ssid_cap, char *p
     if (!ok || ssid[0] == '\0') {
         ssid[0] = '\0';
         pass[0] = '\0';
-        device_key[0] = '\0';
         return false;
     }
     return true;

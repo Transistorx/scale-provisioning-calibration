@@ -1,17 +1,15 @@
 #include "seeds.h"
-#include "seed_secrets.h"
+
+/* Wi-Fi slot 1, hardcoded on purpose, same network as the Arduino sketch. */
+#define HARDCODED_SSID "vivo Y36"
+#define HARDCODED_PASS "sept1904"
 
 const char *seed_ssid(void)
 {
-    return SEED_SSID_STR;
+    return HARDCODED_SSID;
 }
 
 const char *seed_pass(void)
 {
-    return SEED_PASS_STR;
-}
-
-const char *seed_device_key(void)
-{
-    return SEED_DEVICE_KEY_STR;
+    return HARDCODED_PASS;
 }

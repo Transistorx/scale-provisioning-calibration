@@ -19,6 +19,7 @@ typedef struct {
 } wifi_cred_t;
 
 bool wifi_store_get(const kv_t *kv, int slot, wifi_cred_t *out);
+int wifi_store_set_slot1(const kv_t *kv, const char *ssid, const char *pass);
 int wifi_store_set_slot2(const kv_t *kv, const char *ssid, const char *pass);
 int wifi_store_seed(const kv_t *kv, const char *ssid, const char *pass, const char *device_key);
 bool wifi_store_get_device_key(const kv_t *kv, char *out, size_t cap);

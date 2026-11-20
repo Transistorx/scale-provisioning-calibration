@@ -45,7 +45,7 @@ What this means, stated carefully:
 - `idf.py flash` writes the bootloader, the partition table and the app. It does not erase the old NVS area. So your old saved data at 0x9000 should still be physically there after flashing.
 - I could not verify from the code what the NVS library does with the page at 0xE000 if it holds old otadata content. A scale that never did an over-the-air update normally has that area blank, which should be fine.
 - The old sketch stored its calibration under the NVS names recy-combo, recy-scale and recy_scale. The firmware looks for exactly these names at boot (`main/legacy_kv.h`) and imports them if its own calibration store is empty. So the import can work, but only if the old data survives.
-- Danger: at boot the firmware ERASES the whole NVS partition if NVS reports no free pages or a newer version (`init_nvs` in `main/app_main.c`, log line starts with `nvs erase and retry`). If that happens the old calibration is gone, and so are saved Wi-Fi settings (they are re-seeded from your secrets file, section 3).
+- Danger: at boot the firmware ERASES the whole NVS partition if NVS reports no free pages or a newer version (`init_nvs` in `main/app_main.c`, log line starts with `nvs erase and retry`). If that happens the old calibration is gone, and so are saved Wi-Fi settings (slot 1 is rewritten from the hardcoded network at the next boot).
 - An imported calibration is a best guess. The firmware marks it as unverified until you do one real calibration test.
 
 ### Before the first flash
@@ -86,19 +86,12 @@ Keep `old_nvs.bin` somewhere safe. If the import does not work, this file is the
 2. Open PowerShell and run: `. C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1`
 3. Go to the project folder (the folder that contains `partitions.csv`) with `cd`.
 
-### Create your secrets file
+### Wi-Fi slot 1 and the device key are hardcoded
 
-The firmware can start with your Wi-Fi name, password and device key already inside. These are called seeds.
+Slot 1 is always the network hardcoded in `main/seeds.c` (same as the Arduino sketch). It is rewritten at every boot if flash holds something else. The setup page only changes slot 2. The device key is hardcoded in `net_client.c`.
 
-1. Copy `secrets.example.cmake` to `secrets.cmake` in the project folder.
-2. Edit it and fill in your own values:
-   - `SEED_SSID` = your Wi-Fi name (placeholder here: MyWifiName)
-   - `SEED_PASS` = your Wi-Fi password (MyWifiPassword)
-   - `SEED_DEVICE_KEY` = the device key for the server (MyDeviceKey)
-3. The seed network becomes slot 1. Seeding only fills values that are missing in flash. It never overwrites values already saved.
-4. `secrets.cmake` is git-ignored. Never commit it.
-5. The built image contains these values in plain text. Do not share the `.bin` files or the `build` folder.
-6. Because the file is new, run `idf.py reconfigure` once. After that, editing the file is picked up by the build.
+The built image contains the Wi-Fi password and device key in plain text. Do not share the `.bin` files, the `build` folder or the source.
+
 
 ### Build and flash
 
@@ -135,7 +128,7 @@ After every power-up the buzzer cannot sound for about 35 to 42 seconds: the sam
 
 ### Security note
 
-The setup access point is open (no password). While provisioning is active, anyone in radio range can change things: tare, calibration reset or restore, the device key and Wi-Fi slot 2. The provisioning window lasts 10 minutes. Use it only when you are present.
+The setup access point is open (no password). While provisioning is active, anyone in radio range can change things: tare, calibration reset or restore and Wi-Fi slot 2. The provisioning window lasts 10 minutes. Use it only when you are present.
 
 ## 4. Acceptance tests
 
@@ -157,7 +150,7 @@ Fill in the Result column with PASS, FAIL or the number you saw. Use Notes for a
 | B1 | Boot with your Wi-Fi on. | `connecting, slot 1` then `got ip`. | | |
 | B2 | Wait for posts. | `HTTP: 200` about once per second (the log prints a post line when the code changes and about every 30 posts). Real posts to the production server were approved for this test. Device id is scale-01. | | |
 | B3 | Check the server for scale-01. | Weights appear. | | |
-| B4 | Wrong device key: set a wrong key (setup page, E6) and reboot. | `HTTP: 401` and `server rejected the device key`. It keeps trying every 10 s (the interval after a 401). No crash. Put the right key back afterwards. | | |
+| B4 | Wrong device key: temporarily change NET_DEVICE_KEY in net_client.c, rebuild and flash. | `HTTP: 401` and `server rejected the device key`. It keeps trying every 10 s (the interval after a 401). No crash. Restore the real key afterwards. | | |
 | B5 | Turn the router off. | `disconnected, reason=...`, `link lost`. Retries about every 15 s, alternating slots. After about 60 s: `restarting Wi-Fi connection`. | | |
 | B6 | Turn the router on. | It reconnects by itself. | | |
 | B7 | Slot 2 valid, slot 1 not available. | `connecting, slot 2` and it connects. | | |
@@ -188,6 +181,7 @@ Warning: do NOT hold BOOT while you press reset or plug in power. That puts the 
 | Step | What to do | Expected | Result | Notes |
 |---|---|---|---|---|
 | D1 | Power up normally. THEN press and hold BOOT (GPIO0) for 3 s, within the first seconds. The decision window ends 6 s after boot. | `BOOT held for 3000 ms`, then `boot mode PROVISION (held=1 ...)` at about 6 s. | | |
+| D1b | With a saved network and the scale already online and running, press and hold BOOT for 3 s at any time. | `BOOT held while running, restarting into provisioning`, restart, then `boot mode PROVISION`. The RecyScale-XXXX network appears. | | |
 | D2 | On a phone, look for the Wi-Fi network `RecyScale-XXXX`. | It exists and is open (no password). Log: `provisioning: join 'RecyScale-XXXX' and open http://192.168.4.1 (timeout 600 s)`. | | |
 | D3 | Join it. The setup page may pop up. If not, open http://192.168.4.1. | Page titled RecyScale setup with tabs Wi-Fi and Calibration. | | |
 | D4 | Put a weight on the scale during provisioning. | The Calibration tab shows the weight. The buzzer still works above 8 kg. | | |
@@ -202,11 +196,9 @@ Note: some USB serial adapters toggle the DTR and RTS lines. That can hold BOOT 
 | Step | What to do | Expected | Result | Notes |
 |---|---|---|---|---|
 | E1 | Enter provisioning (D1). Open the Wi-Fi tab. | A list of networks and a form. Hint: Saved as Wi-Fi slot 2. Slot 1 is never changed. | | |
-| E2 | Pick a network, type its password, leave Device key empty, press Save. | The page says "Saved, restarting". Log: `saved slot 2 ssid '...'`. | | |
+| E2 | Pick a network, type its password, press Save. | The page says "Saved, restarting". Log: `saved slot 2 ssid '...'`. | | |
 | E3 | After the restart. | It connects (slot 1 if available, else slot 2). | | |
 | E4 | Repeat with a different network. | The new network REPLACES slot 2. Slot 1 is unchanged. | | |
-| E5 | Look at the page and its source after saving. | The device key is never shown (the field is write-only). | | |
-| E6 | Save again with a device key typed in. | Log: `saved slot 2 ssid '...' and device key`. | | |
 
 ### F. Calibration walkthrough
 
@@ -336,7 +328,6 @@ Verify result: spread ____ g, zero return ____ g, error ____ g.
 |---|---|
 | `nvs init failed: ..., restart N of 3` | Storage error. Up to three restarts, 5 s apart. |
 | `storage failure, weighing disabled` (every 10 s) | Storage failed for good. The scale and the buzzer have no readings. Reflash. |
-| `device key is missing, not posting` | No device key saved. Set it in secrets or on the setup page. |
 | `no stored Wi-Fi credentials` | No network saved. Use provisioning. |
 
 ## 6. Known limitations and what is not done

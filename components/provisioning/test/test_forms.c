@@ -55,7 +55,6 @@ TEST_CASE("test_url_decode_truncation_and_caps", TAG)
 typedef struct {
     char ssid[40];
     char pass[72];
-    char key[24];
 } form_out_t;
 
 static void clear_out(form_out_t *o)
@@ -67,33 +66,31 @@ TEST_CASE("test_parse_form_ssid_with_space_and_utf8", TAG)
 {
     form_out_t o;
     clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=Caf%C3%A9+Net&password=p%40ss+w%26rd&device_key=", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=Caf%C3%A9+Net&password=p%40ss+w%26rd", o.ssid, 33, o.pass, 65));
     TEST_ASSERT_EQUAL_STRING("Caf\xc3\xa9 Net", o.ssid);
     TEST_ASSERT_EQUAL_STRING("p@ss w&rd", o.pass);
-    TEST_ASSERT_EQUAL_STRING("", o.key);
 }
 
 TEST_CASE("test_parse_form_empty_ssid_fails", TAG)
 {
     form_out_t o;
     clear_out(&o);
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=&password=abc", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("password=abc", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_FALSE(prov_parse_wifi_form(NULL, o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=a%00b&password=x", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=&password=abc", o.ssid, 33, o.pass, 65));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form("password=abc", o.ssid, 33, o.pass, 65));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form("", o.ssid, 33, o.pass, 65));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form(NULL, o.ssid, 33, o.pass, 65));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=a%00b&password=x", o.ssid, 33, o.pass, 65));
 }
 
 TEST_CASE("test_parse_form_empty_password_ok", TAG)
 {
     form_out_t o;
     clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=Open&password=", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=Open&password=", o.ssid, 33, o.pass, 65));
     TEST_ASSERT_EQUAL_STRING("Open", o.ssid);
     TEST_ASSERT_EQUAL_STRING("", o.pass);
-    TEST_ASSERT_EQUAL_STRING("", o.key);
     clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=Open", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=Open", o.ssid, 33, o.pass, 65));
     TEST_ASSERT_EQUAL_STRING("", o.pass);
 }
 
@@ -106,47 +103,32 @@ TEST_CASE("test_parse_form_oversize_fails", TAG)
     strcpy(body, "ssid=");
     memset(body + 5, 'a', 32);
     strcat(body, "&password=");
-    TEST_ASSERT_TRUE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_TRUE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65));
     TEST_ASSERT_EQUAL(32, strlen(o.ssid));
     memset(body, 0, sizeof(body));
     strcpy(body, "ssid=");
     memset(body + 5, 'a', 33);
-    TEST_ASSERT_FALSE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65));
     memset(body, 0, sizeof(body));
     strcpy(body, "ssid=x&password=");
     memset(body + strlen(body), 'p', 64);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_TRUE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65));
     memset(body, 0, sizeof(body));
     strcpy(body, "ssid=x&password=");
     memset(body + strlen(body), 'p', 65);
-    TEST_ASSERT_FALSE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=x&device_key=0123456789012345678901234", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-}
-
-TEST_CASE("test_parse_form_device_key_optional", TAG)
-{
-    form_out_t o;
-    clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=N&password=p&device_key=abc%2Bdef", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_EQUAL_STRING("abc+def", o.key);
-    clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=N&password=p&device_key=", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_EQUAL_STRING("", o.key);
-    clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=N&password=p", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
-    TEST_ASSERT_EQUAL_STRING("", o.key);
+    TEST_ASSERT_FALSE(prov_parse_wifi_form(body, o.ssid, 33, o.pass, 65));
 }
 
 TEST_CASE("test_parse_form_repeated_and_unknown_fields", TAG)
 {
     form_out_t o;
     clear_out(&o);
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=A&ssid=B&password=p", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=A&ssid=B&password=p", o.ssid, 33, o.pass, 65));
     TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)o.ssid[0]);
     TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)o.pass[0]);
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=A&password=p&password=q", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=A&password=p&password=q", o.ssid, 33, o.pass, 65));
     clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("x=1&ssid=A&&y&password=p&ssidx=9", o.ssid, 33, o.pass, 65, o.key, sizeof(o.key)));
+    TEST_ASSERT_TRUE(prov_parse_wifi_form("x=1&ssid=A&&y&password=p&ssidx=9", o.ssid, 33, o.pass, 65));
     TEST_ASSERT_EQUAL_STRING("A", o.ssid);
     TEST_ASSERT_EQUAL_STRING("p", o.pass);
 }
@@ -155,16 +137,14 @@ TEST_CASE("test_parse_form_never_writes_past_caps", TAG)
 {
     form_out_t o;
     clear_out(&o);
-    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=abcd&password=efgh&device_key=ijkl", o.ssid, 5, o.pass, 5, o.key, 5));
+    TEST_ASSERT_TRUE(prov_parse_wifi_form("ssid=abcd&password=efgh", o.ssid, 5, o.pass, 5));
     TEST_ASSERT_EQUAL_STRING("abcd", o.ssid);
     TEST_ASSERT_EQUAL_UINT8(CANARY, (uint8_t)o.ssid[5]);
     TEST_ASSERT_EQUAL_UINT8(CANARY, (uint8_t)o.pass[5]);
-    TEST_ASSERT_EQUAL_UINT8(CANARY, (uint8_t)o.key[5]);
     clear_out(&o);
-    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=abcde&password=x", o.ssid, 5, o.pass, 5, o.key, 5));
+    TEST_ASSERT_FALSE(prov_parse_wifi_form("ssid=abcde&password=x", o.ssid, 5, o.pass, 5));
     TEST_ASSERT_EQUAL_UINT8(CANARY, (uint8_t)o.ssid[5]);
     TEST_ASSERT_EQUAL_UINT8(CANARY, (uint8_t)o.pass[5]);
-    TEST_ASSERT_EQUAL_UINT8(CANARY, (uint8_t)o.key[5]);
 }
 
 TEST_CASE("test_json_escape_blocks_script_close", TAG)

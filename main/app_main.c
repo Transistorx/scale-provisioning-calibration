@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_attr.h"
@@ -28,6 +29,8 @@
 #define AP_SSID_CAP 40
 #define APP_NS "recy"
 #define RESTART_DELAY_MS 2000
+#define FORCE_PROV_KEY "force_prov"
+#define RUN_BUTTON_POLL_MS 200
 
 static const char *TAG = "app";
 
@@ -46,19 +49,34 @@ static esp_err_t init_nvs(void)
     return e;
 }
 
-static bool take_prov_timeout_flag(const kv_t *kv)
+static bool take_flag(const kv_t *kv, const char *key)
 {
     unsigned char v = 0;
     size_t len = sizeof(v);
-    if (kv->read(kv->ctx, PROV_TIMEOUT_KEY, &v, &len) != 0 || len != 1 || v != 1) {
+    if (kv->read(kv->ctx, key, &v, &len) != 0 || len != 1 || v != 1) {
         return false;
     }
     const unsigned char zero = 0;
-    int rc = kv->write(kv->ctx, PROV_TIMEOUT_KEY, &zero, 1);
+    int rc = kv->write(kv->ctx, key, &zero, 1);
     if (rc != 0) {
-        ESP_LOGW(TAG, "could not clear prov_timeout flag: %d", rc);
+        ESP_LOGW(TAG, "could not clear flag %s: %d", key, rc);
     }
     return true;
+}
+
+/* Slot 1 is always the hardcoded network. Rewritten only when flash holds something else. */
+static void ensure_slot1(const kv_t *kv)
+{
+    wifi_cred_t cur;
+    if (wifi_store_get(kv, 1, &cur) && strcmp(cur.ssid, seed_ssid()) == 0 && strcmp(cur.pass, seed_pass()) == 0) {
+        return;
+    }
+    int rc = wifi_store_set_slot1(kv, seed_ssid(), seed_pass());
+    if (rc != 0) {
+        ESP_LOGW(TAG, "could not set Wi-Fi slot 1: %d", rc);
+    } else {
+        ESP_LOGI(TAG, "Wi-Fi slot 1 set to the hardcoded network");
+    }
 }
 
 static void import_legacy_if_needed(const kv_t *kv)
@@ -143,13 +161,9 @@ void app_main(void)
     nvs_fail_reset();
 
     kv_t kv = kv_nvs_open(APP_NS);
-    int rc = wifi_store_seed(&kv, seed_ssid(), seed_pass(), seed_device_key());
-    if (rc < 0) {
-        ESP_LOGW(TAG, "wifi seed failed: %d", rc);
-    } else {
-        ESP_LOGI(TAG, "wifi seed ok: %d", rc);
-    }
-    bool prev_timeout = take_prov_timeout_flag(&kv);
+    ensure_slot1(&kv);
+    bool prev_timeout = take_flag(&kv, PROV_TIMEOUT_KEY);
+    bool force_prov = take_flag(&kv, FORCE_PROV_KEY);
 
     import_legacy_if_needed(&kv);
     kv_nvs_close(&kv);
@@ -171,7 +185,7 @@ void app_main(void)
     if (t < BOOT_GRACE_MS) {
         vTaskDelay(pdMS_TO_TICKS(BOOT_GRACE_MS - t));
     }
-    bool held = button_monitor_held();
+    bool held = force_prov || button_monitor_held();
     bool wifi_ok = false;
     if (!held) {
         t = uptime_ms();
@@ -196,5 +210,23 @@ void app_main(void)
         kv_nvs_close(&tkv);
         vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
         esp_restart();
+    }
+
+    /* Normal mode: holding BOOT for 3 s at any time reboots into provisioning, so the
+     * setup page (calibration, replace Wi-Fi slot 2) stays reachable while a network is saved. */
+    for (;;) {
+        if (button_monitor_held()) {
+            ESP_LOGW(TAG, "BOOT held while running, restarting into provisioning");
+            const unsigned char one = 1;
+            kv_t fkv = kv_nvs_open(APP_NS);
+            int frc = fkv.write(fkv.ctx, FORCE_PROV_KEY, &one, 1);
+            kv_nvs_close(&fkv);
+            if (frc != 0) {
+                ESP_LOGW(TAG, "could not write force_prov marker: %d", frc);
+            }
+            vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
+            esp_restart();
+        }
+        vTaskDelay(pdMS_TO_TICKS(RUN_BUTTON_POLL_MS));
     }
 }
