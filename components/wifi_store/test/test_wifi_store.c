@@ -257,3 +257,124 @@ TEST_CASE("test_device_key_roundtrip_and_limits", TAG)
     TEST_ASSERT_TRUE(wifi_store_get_device_key(&kv, small, sizeof(small)));
     TEST_ASSERT_EQUAL_STRING("abc", small);
 }
+
+typedef struct {
+    kv_t inner;
+    const char *fail_key;
+    int writes;
+} faulty_t;
+
+static faulty_t g_faulty;
+
+static int faulty_read(void *ctx, const char *key, void *buf, size_t *len)
+{
+    faulty_t *f = ctx;
+    if (f->fail_key && strcmp(key, f->fail_key) == 0) {
+        return -7;
+    }
+    return f->inner.read(f->inner.ctx, key, buf, len);
+}
+
+static int faulty_write(void *ctx, const char *key, const void *buf, size_t len)
+{
+    faulty_t *f = ctx;
+    f->writes++;
+    return f->inner.write(f->inner.ctx, key, buf, len);
+}
+
+static void faulty_setup(kv_t *kv, const char *fail_key)
+{
+    kv_ram_init(&g_ram, &g_faulty.inner);
+    g_faulty.fail_key = NULL;
+    g_faulty.writes = 0;
+    kv->read = faulty_read;
+    kv->write = faulty_write;
+    kv->ctx = &g_faulty;
+    TEST_ASSERT_EQUAL(0, wifi_store_seed(kv, "Kept", "keptpw", "keptkey"));
+    g_faulty.fail_key = fail_key;
+    g_faulty.writes = 0;
+}
+
+static void check_read_error_blocks_seed(const char *fail_key)
+{
+    kv_t kv;
+    faulty_setup(&kv, fail_key);
+    TEST_ASSERT_TRUE(wifi_store_seed(&kv, "Intruder", "intruderpw", "intruderkey") < 0);
+    TEST_ASSERT_EQUAL(0, g_faulty.writes);
+    g_faulty.fail_key = NULL;
+    wifi_cred_t c;
+    TEST_ASSERT_TRUE(wifi_store_get(&kv, 1, &c));
+    TEST_ASSERT_EQUAL_STRING("Kept", c.ssid);
+    TEST_ASSERT_EQUAL_STRING("keptpw", c.pass);
+    char key[129];
+    TEST_ASSERT_TRUE(wifi_store_get_device_key(&kv, key, sizeof(key)));
+    TEST_ASSERT_EQUAL_STRING("keptkey", key);
+}
+
+TEST_CASE("test_seed_read_error_on_slot1_ssid_overwrites_nothing", TAG)
+{
+    check_read_error_blocks_seed(WIFI_STORE_KEY_W1_SSID);
+}
+
+TEST_CASE("test_seed_read_error_on_device_key_overwrites_nothing", TAG)
+{
+    check_read_error_blocks_seed(WIFI_STORE_KEY_DEVICE_KEY);
+}
+
+TEST_CASE("test_seed_read_error_on_slot1_pass_overwrites_nothing", TAG)
+{
+    kv_t kv;
+    kv_ram_init(&g_ram, &g_faulty.inner);
+    g_faulty.fail_key = WIFI_STORE_KEY_W1_PASS;
+    g_faulty.writes = 0;
+    kv.read = faulty_read;
+    kv.write = faulty_write;
+    kv.ctx = &g_faulty;
+    TEST_ASSERT_TRUE(wifi_store_seed(&kv, "Net", "pw", NULL) < 0);
+    TEST_ASSERT_EQUAL(0, g_faulty.writes);
+    g_faulty.fail_key = NULL;
+    wifi_cred_t c;
+    TEST_ASSERT_FALSE(wifi_store_get(&kv, 1, &c));
+}
+
+TEST_CASE("test_seed_read_error_on_one_part_still_seeds_other", TAG)
+{
+    kv_t kv;
+    kv_ram_init(&g_ram, &g_faulty.inner);
+    g_faulty.fail_key = WIFI_STORE_KEY_DEVICE_KEY;
+    g_faulty.writes = 0;
+    kv.read = faulty_read;
+    kv.write = faulty_write;
+    kv.ctx = &g_faulty;
+    TEST_ASSERT_TRUE(wifi_store_seed(&kv, "Net", "pw", "key") < 0);
+    g_faulty.fail_key = NULL;
+    wifi_cred_t c;
+    TEST_ASSERT_TRUE(wifi_store_get(&kv, 1, &c));
+    char key[129];
+    TEST_ASSERT_FALSE(wifi_store_get_device_key(&kv, key, sizeof(key)));
+}
+
+TEST_CASE("test_seed_genuinely_absent_keys_still_seeded_through_wrapper", TAG)
+{
+    kv_t kv;
+    kv_ram_init(&g_ram, &g_faulty.inner);
+    g_faulty.fail_key = NULL;
+    g_faulty.writes = 0;
+    kv.read = faulty_read;
+    kv.write = faulty_write;
+    kv.ctx = &g_faulty;
+    TEST_ASSERT_EQUAL(0, wifi_store_seed(&kv, "Net", "pw", "key"));
+    wifi_cred_t c;
+    TEST_ASSERT_TRUE(wifi_store_get(&kv, 1, &c));
+    char key[129];
+    TEST_ASSERT_TRUE(wifi_store_get_device_key(&kv, key, sizeof(key)));
+    TEST_ASSERT_EQUAL_STRING("key", key);
+}
+
+TEST_CASE("test_get_password_read_error_is_failure_not_empty", TAG)
+{
+    kv_t kv;
+    faulty_setup(&kv, WIFI_STORE_KEY_W1_PASS);
+    wifi_cred_t c;
+    TEST_ASSERT_FALSE(wifi_store_get(&kv, 1, &c));
+}

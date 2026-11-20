@@ -21,12 +21,18 @@ static int write_str(const kv_t *kv, const char *key, const char *s)
     return kv->write(kv->ctx, key, s, strlen(s) + 1);
 }
 
-static bool exists(const kv_t *kv, const char *key)
+static int presence(const kv_t *kv, const char *key)
 {
     char b[1];
     size_t len = 0;
     int rc = kv->read(kv->ctx, key, b, &len);
-    return rc == 0 || rc == -2;
+    if (rc == 0 || rc == -2) {
+        return 1;
+    }
+    if (rc == -1) {
+        return 0;
+    }
+    return rc < 0 ? rc : -1;
 }
 
 static bool valid_len(const char *s, size_t min, size_t max)
@@ -91,29 +97,44 @@ int wifi_store_seed(const kv_t *kv, const char *ssid, const char *pass, const ch
         return ERR_INVALID;
     }
     int result = 0;
-    if (ssid && ssid[0] != '\0' && !exists(kv, WIFI_STORE_KEY_W1_SSID)) {
-        const char *p = pass ? pass : "";
-        if (!valid_len(ssid, 1, WIFI_STORE_SSID_MAX) || !valid_len(p, 0, WIFI_STORE_PASS_MAX)) {
-            result = ERR_INVALID;
-        } else {
-            int rc = write_str(kv, WIFI_STORE_KEY_W1_PASS, p);
-            if (rc == 0) {
-                rc = write_str(kv, WIFI_STORE_KEY_W1_SSID, ssid);
-            }
-            if (rc != 0) {
-                result = rc < 0 ? rc : -1;
+    if (ssid && ssid[0] != '\0') {
+        int have_ssid = presence(kv, WIFI_STORE_KEY_W1_SSID);
+        int have_pass = have_ssid == 0 ? presence(kv, WIFI_STORE_KEY_W1_PASS) : 0;
+        if (have_ssid < 0) {
+            result = have_ssid;
+        } else if (have_pass < 0) {
+            result = have_pass;
+        } else if (have_ssid == 0) {
+            const char *p = pass ? pass : "";
+            if (!valid_len(ssid, 1, WIFI_STORE_SSID_MAX) || !valid_len(p, 0, WIFI_STORE_PASS_MAX)) {
+                result = ERR_INVALID;
+            } else {
+                int rc = write_str(kv, WIFI_STORE_KEY_W1_PASS, p);
+                if (rc == 0) {
+                    rc = write_str(kv, WIFI_STORE_KEY_W1_SSID, ssid);
+                }
+                if (rc != 0) {
+                    result = rc < 0 ? rc : -1;
+                }
             }
         }
     }
-    if (device_key && device_key[0] != '\0' && !exists(kv, WIFI_STORE_KEY_DEVICE_KEY)) {
-        if (!valid_len(device_key, 1, WIFI_STORE_DEVICE_KEY_MAX)) {
+    if (device_key && device_key[0] != '\0') {
+        int have_key = presence(kv, WIFI_STORE_KEY_DEVICE_KEY);
+        if (have_key < 0) {
             if (result == 0) {
-                result = ERR_INVALID;
+                result = have_key;
             }
-        } else {
-            int rc = write_str(kv, WIFI_STORE_KEY_DEVICE_KEY, device_key);
-            if (rc != 0 && result == 0) {
-                result = rc < 0 ? rc : -1;
+        } else if (have_key == 0) {
+            if (!valid_len(device_key, 1, WIFI_STORE_DEVICE_KEY_MAX)) {
+                if (result == 0) {
+                    result = ERR_INVALID;
+                }
+            } else {
+                int rc = write_str(kv, WIFI_STORE_KEY_DEVICE_KEY, device_key);
+                if (rc != 0 && result == 0) {
+                    result = rc < 0 ? rc : -1;
+                }
             }
         }
     }
