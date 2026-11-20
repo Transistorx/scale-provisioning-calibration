@@ -40,7 +40,7 @@ static float median_sorted(const float *a, int n)
     return (n & 1) ? a[n / 2] : 0.5f * (a[n / 2 - 1] + a[n / 2]);
 }
 
-static void measure_stats(cal_session_t *s)
+__attribute__((noinline)) static void measure_stats(cal_session_t *s)
 {
     float tmp[CALS_MAX_SAMPLES];
     int n = s->n_samples;
@@ -101,7 +101,7 @@ static void conclude(cal_session_t *s, bool timed_out)
     }
 }
 
-static bool window_stats(const cal_session_t *s, uint32_t now_ms, double *drift, double *resid_sd, double *mean)
+__attribute__((noinline)) static bool window_stats(const cal_session_t *s, uint32_t now_ms, double *drift, double *resid_sd, double *mean)
 {
     double x[CALS_WINDOW_MAX];
     double y[CALS_WINDOW_MAX];
@@ -147,7 +147,7 @@ static bool window_stats(const cal_session_t *s, uint32_t now_ms, double *drift,
     return true;
 }
 
-static bool robust_drift(const cal_session_t *s, uint32_t now_ms, double *drift)
+__attribute__((noinline)) static bool robust_drift(const cal_session_t *s, uint32_t now_ms, double *drift)
 {
     float old_v[CALS_WINDOW_MAX];
     float new_v[CALS_WINDOW_MAX];
@@ -223,7 +223,8 @@ cal_session_state_t cal_session_feed(cal_session_t *s, double net_counts, uint32
     double nz = noise_floor(s);
 
     if (s->state == CALS_SETTLING) {
-        if (have && drift < DRIFT_LIMIT_NOISE * nz && resid_sd < RESID_LIMIT_NOISE * nz) {
+        if (have && (uint32_t)(now_ms - s->start_ms) >= CALS_MIN_SETTLE_MS && drift < DRIFT_LIMIT_NOISE * nz &&
+            resid_sd < RESID_LIMIT_NOISE * nz) {
             s->settle_ms = (uint32_t)(now_ms - s->start_ms);
             if (mean < (double)s->cfg.min_net_counts) {
                 s->state = CALS_FAIL_SMALL;
@@ -255,7 +256,7 @@ cal_session_state_t cal_session_feed(cal_session_t *s, double net_counts, uint32
     if (s->n_samples < CALS_MAX_SAMPLES) {
         s->n_samples++;
     }
-    if (s->n_samples >= MIN_KEPT) {
+    if (s->n_samples >= MIN_KEPT && (uint32_t)(now_ms - s->measure_start_ms) >= CALS_MIN_MEASURE_MS) {
         conclude(s, false);
         if (s->state != CALS_MEASURING) {
             return s->state;

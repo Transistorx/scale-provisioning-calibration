@@ -125,8 +125,9 @@ TEST_CASE("test_stops_when_standard_error_reaches_target", "[cal_session]")
     TEST_ASSERT_TRUE(r.sd / sqrtf((float)r.n) <= cfg.target_se_counts);
     TEST_ASSERT_FLOAT_WITHIN(15.0f, 20000.0f, r.counts);
     uint32_t used = (te - ms) / DT_MS;
+    uint32_t cap_used = used < CALS_MAX_SAMPLES ? used : CALS_MAX_SAMPLES;
     TEST_ASSERT_TRUE(r.n <= used + 1);
-    TEST_ASSERT_TRUE(r.n + 8 >= used);
+    TEST_ASSERT_TRUE(r.n + 8 >= cap_used);
 }
 
 TEST_CASE("test_never_settles_returns_FAIL_CREEP", "[cal_session]")
@@ -177,7 +178,7 @@ TEST_CASE("test_no_samples_returns_FAIL_SENSOR_via_tick", "[cal_session]")
     cfg.target_se_counts = 0.01f;
     cal_session_start(&s, &cfg, 0);
     t = 0;
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 400; i++) {
         t += DT_MS;
         cal_session_feed(&s, noisy(5000.0f), t);
     }
@@ -233,8 +234,8 @@ TEST_CASE("test_settle_ms_reported", "[cal_session]")
     cal_test_t r;
     uint32_t ms;
     TEST_ASSERT_TRUE(cal_session_result(&s, &r, &ms));
-    TEST_ASSERT_TRUE(ms > 1000);
-    TEST_ASSERT_TRUE(ms < 3000);
+    TEST_ASSERT_TRUE(ms >= CALS_MIN_SETTLE_MS);
+    TEST_ASSERT_TRUE(ms < CALS_MIN_SETTLE_MS + 1500);
     TEST_ASSERT_TRUE(t_meas != 0);
     TEST_ASSERT_EQUAL_UINT32(t_meas - 5000, ms);
 }
@@ -271,7 +272,7 @@ TEST_CASE("test_flat_stream_settles_at_10_and_80_sps", "[cal_session]")
         cal_test_t r;
         uint32_t ms;
         TEST_ASSERT_TRUE(cal_session_result(&s, &r, &ms));
-        TEST_ASSERT_TRUE(ms >= 750 && ms <= 3000);
+        TEST_ASSERT_TRUE(ms >= CALS_MIN_SETTLE_MS && ms <= CALS_MIN_SETTLE_MS + 1500);
         TEST_ASSERT_FLOAT_WITHIN(15.0f, 20000.0f, r.counts);
     }
 }
@@ -323,4 +324,57 @@ TEST_CASE("test_noisy_stream_returns_FAIL_NOISY", "[cal_session]")
     cal_test_t r;
     uint32_t ms;
     TEST_ASSERT_FALSE(cal_session_result(&s, &r, &ms));
+}
+
+TEST_CASE("test_flat_stream_needs_min_settle_and_min_measure_at_10_and_80_sps", "[cal_session]")
+{
+    static const uint32_t dts[] = { 100, 12 };
+    for (int k = 0; k < 2; k++) {
+        lcg_seed(41 + (uint32_t)k);
+        cal_session_cfg_t cfg = default_cfg();
+        cal_session_t s;
+        cal_session_start(&s, &cfg, 0);
+        uint32_t te;
+        TEST_ASSERT_EQUAL(CALS_DONE, run_flat_dt(&s, 20000.0f, dts[k], -1, 0.0f, NULL, &te));
+        cal_test_t r;
+        uint32_t ms;
+        TEST_ASSERT_TRUE(cal_session_result(&s, &r, &ms));
+        TEST_ASSERT_TRUE(ms >= CALS_MIN_SETTLE_MS);
+        TEST_ASSERT_TRUE(te - ms >= CALS_MIN_MEASURE_MS);
+        TEST_ASSERT_TRUE(te - ms <= CALS_MIN_MEASURE_MS + 2 * dts[k]);
+        TEST_ASSERT_TRUE(r.n >= 8);
+    }
+}
+
+TEST_CASE("test_never_declares_settled_before_three_seconds_even_when_flat", "[cal_session]")
+{
+    lcg_seed(43);
+    cal_session_cfg_t cfg = default_cfg();
+    cal_session_t s;
+    cal_session_start(&s, &cfg, 0);
+    for (uint32_t t = 12; t < CALS_MIN_SETTLE_MS; t += 12) {
+        TEST_ASSERT_EQUAL(CALS_SETTLING, cal_session_feed(&s, noisy(20000.0f), t));
+    }
+}
+
+TEST_CASE("test_creeping_stream_fails_creep_at_30_s_with_default_timeouts", "[cal_session]")
+{
+    lcg_seed(47);
+    cal_session_cfg_t cfg = default_cfg();
+    cfg.settle_timeout_ms = 30000;
+    cal_session_t s;
+    cal_session_start(&s, &cfg, 0);
+    cal_session_state_t st = CALS_SETTLING;
+    uint32_t t = 0;
+    while (t < 29900) {
+        t += 100;
+        st = cal_session_feed(&s, noisy(20000.0f + 160.0f * ((float)t / 1000.0f)), t);
+        TEST_ASSERT_EQUAL(CALS_SETTLING, st);
+    }
+    while (t < 30200 && st == CALS_SETTLING) {
+        t += 100;
+        st = cal_session_feed(&s, noisy(20000.0f + 160.0f * ((float)t / 1000.0f)), t);
+    }
+    TEST_ASSERT_EQUAL(CALS_FAIL_CREEP, st);
+    TEST_ASSERT_TRUE(t >= 30000);
 }
