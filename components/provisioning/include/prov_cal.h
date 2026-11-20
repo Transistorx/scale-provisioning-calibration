@@ -186,6 +186,18 @@ bool prov_gate_close(prov_gate_t *g);
 
 bool prov_csrf_header_ok(const char *value);
 
+typedef struct {
+    const char *path;
+    prov_job_kind_t kind;
+} prov_post_route_t;
+
+/*
+ * Every job POST route. The route registration iterates this table and every one of these
+ * handlers rejects a request without the exact header X-Recy: 1 before reading the body.
+ */
+extern const prov_post_route_t PROV_POST_ROUTES[];
+size_t prov_post_route_count(void);
+
 /* Job worker (hardware side). */
 esp_err_t prov_cal_worker_start(void);
 bool prov_cal_worker_busy(void);

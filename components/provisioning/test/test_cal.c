@@ -124,13 +124,30 @@ TEST_CASE("test_gate_confirm_needs_matching_pending", TAG)
     TEST_ASSERT_FALSE(g.pending.set);
 }
 
-TEST_CASE("test_csrf_header_helper", TAG)
+TEST_CASE("test_csrf_header_helper_exact_value_only", TAG)
 {
     TEST_ASSERT_TRUE(prov_csrf_header_ok("1"));
-    TEST_ASSERT_FALSE(prov_csrf_header_ok("0"));
-    TEST_ASSERT_FALSE(prov_csrf_header_ok(""));
-    TEST_ASSERT_FALSE(prov_csrf_header_ok("11"));
+    const char *bad[] = {"", "0", "11", "1 ", " 1", "true", "1234", "12345678", "yes"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        TEST_ASSERT_FALSE_MESSAGE(prov_csrf_header_ok(bad[i]), bad[i]);
+    }
     TEST_ASSERT_FALSE(prov_csrf_header_ok(NULL));
+}
+
+TEST_CASE("test_every_job_kind_has_a_guarded_post_route", TAG)
+{
+    const prov_job_kind_t kinds[] = {PJK_TARE, PJK_CALIBRATE, PJK_VERIFY, PJK_RESTORE, PJK_RESET};
+    TEST_ASSERT_EQUAL(sizeof(kinds) / sizeof(kinds[0]), prov_post_route_count());
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+        int found = 0;
+        for (size_t i = 0; i < prov_post_route_count(); i++) {
+            if (PROV_POST_ROUTES[i].kind == kinds[k]) {
+                found++;
+                TEST_ASSERT_EQUAL_INT(0, strncmp(PROV_POST_ROUTES[i].path, "/api/", 5));
+            }
+        }
+        TEST_ASSERT_EQUAL(1, found);
+    }
 }
 
 typedef enum { VM_GOOD, VM_STUCK, VM_NO_SENSOR, VM_ZERO_STUCK } verify_mode_t;
@@ -141,6 +158,9 @@ typedef struct {
     bool locked;
     int applies;
     int restores;
+    int copies;
+    int bump_seq_on_copy;
+    bool force_seq_mismatch;
     esp_err_t restore_result;
     bool not_zeroed;
     int zero_change_at;
@@ -219,7 +239,12 @@ static uint32_t f_now(void *c)
 
 static esp_err_t f_cal_copy(void *c, cal_t *out)
 {
-    *out = ((fake_t *)c)->cal;
+    fake_t *f = c;
+    f->copies++;
+    *out = f->cal;
+    if (f->bump_seq_on_copy > 0 && f->copies == f->bump_seq_on_copy) {
+        out->seq += 1;
+    }
     return ESP_OK;
 }
 
@@ -238,7 +263,7 @@ static esp_err_t f_apply(void *c, const cal_t *n)
 static esp_err_t f_apply_if_seq(void *c, const cal_t *n, uint32_t seq)
 {
     fake_t *f = c;
-    if (f->cal.seq != seq) {
+    if (f->force_seq_mismatch || f->cal.seq != seq) {
         return ESP_ERR_INVALID_STATE;
     }
     return f_apply(c, n);
@@ -996,18 +1021,35 @@ TEST_CASE("test_existing_cal_with_nan_learned_values", TAG)
     TEST_ASSERT_TRUE(cal_blob_encode(&f.applied, blob, sizeof(blob)) > 0);
 }
 
-TEST_CASE("test_apply_if_seq_mismatch_reports_changed", TAG)
+TEST_CASE("test_calibration_changed_between_copies_fails_without_saving", TAG)
 {
     fake_t f;
     prov_outcome_t out;
     fake_init(&f);
+    f.bump_seq_on_copy = 2;
     prov_ops_t ops = make_ops(&f);
-    ops.apply_if_seq = f_apply_if_seq;
-    f.cal.seq = 3;
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, f_apply_if_seq(&f, &f.cal, 2));
     prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
-    TEST_ASSERT_EQUAL(PJ_DONE, out.state);
-    TEST_ASSERT_EQUAL(1, f.applies);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "calibration changed"));
+    TEST_ASSERT_EQUAL(0, f.applies);
+    TEST_ASSERT_FALSE(out.cal_changed);
+    assert_lock_balanced(&f);
+}
+
+TEST_CASE("test_apply_if_seq_invalid_state_maps_to_changed_message", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    f.force_seq_mismatch = true;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "calibration changed"));
+    TEST_ASSERT_EQUAL(0, f.applies);
+    TEST_ASSERT_FALSE(out.cal_changed);
+    TEST_ASSERT_EQUAL_UINT8(0, f.cal.npoints);
+    assert_lock_balanced(&f);
 }
 
 TEST_CASE("test_verify_flow_names_zero_stuck_above_tolerance", TAG)

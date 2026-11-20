@@ -98,6 +98,9 @@ static esp_err_t post_job(httpd_req_t *req, prov_job_kind_t kind)
     size_t total = 0;
 
     body[0] = '\0';
+    if (!prov_csrf_ok(req)) {
+        return send_error(req, "403 Forbidden", "missing request header");
+    }
     if (req->content_len > BODY_MAX) {
         return send_error(req, "413 Payload Too Large", "request too large");
     }
@@ -156,17 +159,43 @@ static esp_err_t h_reset(httpd_req_t *req)
 
 static const httpd_uri_t URI_WEIGHT = {.uri = "/api/weight", .method = HTTP_GET, .handler = h_weight};
 static const httpd_uri_t URI_CAL = {.uri = "/api/cal", .method = HTTP_GET, .handler = h_cal};
-static const httpd_uri_t URI_TARE = {.uri = "/api/tare", .method = HTTP_POST, .handler = h_tare};
-static const httpd_uri_t URI_CALIBRATE = {.uri = "/api/calibrate", .method = HTTP_POST, .handler = h_calibrate};
-static const httpd_uri_t URI_VERIFY = {.uri = "/api/verify", .method = HTTP_POST, .handler = h_verify};
-static const httpd_uri_t URI_RESTORE = {.uri = "/api/restore", .method = HTTP_POST, .handler = h_restore};
-static const httpd_uri_t URI_RESET = {.uri = "/api/reset", .method = HTTP_POST, .handler = h_reset};
+
+typedef esp_err_t (*post_handler_t)(httpd_req_t *req);
+
+static post_handler_t post_handler_for(prov_job_kind_t kind)
+{
+    switch (kind) {
+    case PJK_TARE:
+        return h_tare;
+    case PJK_CALIBRATE:
+        return h_calibrate;
+    case PJK_VERIFY:
+        return h_verify;
+    case PJK_RESTORE:
+        return h_restore;
+    case PJK_RESET:
+        return h_reset;
+    default:
+        return NULL;
+    }
+}
 
 esp_err_t prov_cal_register(httpd_handle_t server)
 {
-    const httpd_uri_t *routes[] = {&URI_WEIGHT, &URI_CAL, &URI_TARE, &URI_CALIBRATE, &URI_VERIFY, &URI_RESTORE, &URI_RESET};
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-        esp_err_t e = httpd_register_uri_handler(server, routes[i]);
+    const httpd_uri_t *gets[] = {&URI_WEIGHT, &URI_CAL};
+    for (size_t i = 0; i < sizeof(gets) / sizeof(gets[0]); i++) {
+        esp_err_t e = httpd_register_uri_handler(server, gets[i]);
+        if (e != ESP_OK) {
+            return e;
+        }
+    }
+    for (size_t i = 0; i < prov_post_route_count(); i++) {
+        const prov_post_route_t *r = &PROV_POST_ROUTES[i];
+        httpd_uri_t u = {.uri = r->path, .method = HTTP_POST, .handler = post_handler_for(r->kind)};
+        if (!u.handler) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        esp_err_t e = httpd_register_uri_handler(server, &u);
         if (e != ESP_OK) {
             return e;
         }

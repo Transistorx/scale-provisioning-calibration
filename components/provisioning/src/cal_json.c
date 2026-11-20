@@ -375,3 +375,16 @@ bool prov_csrf_header_ok(const char *value)
 {
     return value && strcmp(value, "1") == 0;
 }
+
+const prov_post_route_t PROV_POST_ROUTES[] = {
+    {"/api/tare", PJK_TARE},
+    {"/api/calibrate", PJK_CALIBRATE},
+    {"/api/verify", PJK_VERIFY},
+    {"/api/restore", PJK_RESTORE},
+    {"/api/reset", PJK_RESET},
+};
+
+size_t prov_post_route_count(void)
+{
+    return sizeof(PROV_POST_ROUTES) / sizeof(PROV_POST_ROUTES[0]);
+}
