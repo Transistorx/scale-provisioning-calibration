@@ -196,6 +196,11 @@ size_t prov_json_weight(char *buf, size_t cap, const prov_weight_view_t *v)
     } else {
         jf(&j, ",\"live\":null");
     }
+    if (v->pending_valid && v->state == PJ_NEEDS_CONFIRM) {
+        jnum(&j, ",\"pending_kg\":", v->pending_kg, 4);
+    } else {
+        jf(&j, ",\"pending_kg\":null");
+    }
     jf(&j, ",\"state\":\"%s\"", prov_job_state_name(v->state));
     jnum(&j, ",\"progress\":", clamp01(v->progress), 3);
     jf(&j, ",\"msg\":\"%s\"}", esc);
@@ -326,12 +331,47 @@ bool prov_validate_request(prov_job_kind_t kind, const char *body, float *kg, bo
     return true;
 }
 
-int prov_submit(prov_job_t *j, prov_job_kind_t kind, char *buf, size_t cap)
+void prov_gate_init(prov_gate_t *g)
 {
-    if (!prov_job_try_start(j, kind)) {
+    memset(g, 0, sizeof(*g));
+    prov_job_init(&g->job);
+}
+
+int prov_gate_submit(prov_gate_t *g, prov_job_kind_t kind, float kg, bool confirm, prov_pending_t *take, char *buf, size_t cap)
+{
+    if (take) {
+        memset(take, 0, sizeof(*take));
+    }
+    if (g->closed) {
+        prov_json_error(buf, cap, "restarting");
+        return 503;
+    }
+    if (g->job.running) {
         prov_json_busy(buf, cap);
         return 409;
     }
+    if (kind == PJK_CALIBRATE && confirm) {
+        if (!g->pending.set || !isfinite(kg) || fabsf(kg - g->pending.kg) > PROV_PENDING_KG_TOL) {
+            prov_json_error(buf, cap, "nothing to confirm");
+            return 400;
+        }
+        if (take) {
+            *take = g->pending;
+        }
+    }
+    memset(&g->pending, 0, sizeof(g->pending));
+    prov_job_try_start(&g->job, kind);
     prov_json_started(buf, cap);
     return 202;
+}
+
+bool prov_gate_close(prov_gate_t *g)
+{
+    g->closed = true;
+    return g->job.running;
+}
+
+bool prov_csrf_header_ok(const char *value)
+{
+    return value && strcmp(value, "1") == 0;
 }

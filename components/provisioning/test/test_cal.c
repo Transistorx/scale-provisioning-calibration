@@ -64,28 +64,86 @@ TEST_CASE("test_form_get_decodes_first_match", TAG)
 
 TEST_CASE("test_second_calibrate_while_busy_returns_409", TAG)
 {
-    prov_job_t j;
+    prov_gate_t g;
     char body[64];
-    prov_job_init(&j);
-    TEST_ASSERT_EQUAL(202, prov_submit(&j, PJK_CALIBRATE, body, sizeof(body)));
+    prov_pending_t take;
+    prov_gate_init(&g);
+    TEST_ASSERT_EQUAL(202, prov_gate_submit(&g, PJK_CALIBRATE, 1.0f, false, &take, body, sizeof(body)));
     TEST_ASSERT_EQUAL_STRING("{\"started\":true}", body);
-    TEST_ASSERT_TRUE(j.running);
-    TEST_ASSERT_EQUAL(409, prov_submit(&j, PJK_CALIBRATE, body, sizeof(body)));
+    TEST_ASSERT_TRUE(g.job.running);
+    TEST_ASSERT_EQUAL(409, prov_gate_submit(&g, PJK_CALIBRATE, 1.0f, false, &take, body, sizeof(body)));
     TEST_ASSERT_EQUAL_STRING("{\"busy\":true}", body);
-    TEST_ASSERT_EQUAL(409, prov_submit(&j, PJK_TARE, body, sizeof(body)));
-    prov_job_finish(&j, PJ_DONE, "ok");
-    TEST_ASSERT_FALSE(j.running);
-    TEST_ASSERT_EQUAL(202, prov_submit(&j, PJK_TARE, body, sizeof(body)));
+    TEST_ASSERT_EQUAL(409, prov_gate_submit(&g, PJK_TARE, 0.0f, false, &take, body, sizeof(body)));
+    prov_job_finish(&g.job, PJ_DONE, "ok");
+    TEST_ASSERT_FALSE(g.job.running);
+    TEST_ASSERT_EQUAL(202, prov_gate_submit(&g, PJK_TARE, 0.0f, false, &take, body, sizeof(body)));
 }
 
-typedef enum { VM_GOOD, VM_STUCK, VM_NO_SENSOR } verify_mode_t;
+TEST_CASE("test_gate_closed_refuses_and_close_reports_running", TAG)
+{
+    prov_gate_t g;
+    char body[64];
+    prov_pending_t take;
+    prov_gate_init(&g);
+    TEST_ASSERT_FALSE(prov_gate_close(&g));
+    TEST_ASSERT_EQUAL(503, prov_gate_submit(&g, PJK_RESET, 0.0f, true, &take, body, sizeof(body)));
+    TEST_ASSERT_NOT_NULL(strstr(body, "restarting"));
+    prov_gate_init(&g);
+    TEST_ASSERT_EQUAL(202, prov_gate_submit(&g, PJK_VERIFY, 1.0f, false, &take, body, sizeof(body)));
+    TEST_ASSERT_TRUE(prov_gate_close(&g));
+    TEST_ASSERT_EQUAL(503, prov_gate_submit(&g, PJK_TARE, 0.0f, false, &take, body, sizeof(body)));
+    prov_job_finish(&g.job, PJ_DONE, "ok");
+    TEST_ASSERT_FALSE(prov_gate_close(&g));
+    TEST_ASSERT_EQUAL(503, prov_gate_submit(&g, PJK_TARE, 0.0f, false, &take, body, sizeof(body)));
+}
+
+TEST_CASE("test_gate_confirm_needs_matching_pending", TAG)
+{
+    prov_gate_t g;
+    char body[64];
+    prov_pending_t take;
+    prov_gate_init(&g);
+    TEST_ASSERT_EQUAL(400, prov_gate_submit(&g, PJK_CALIBRATE, 1.5f, true, &take, body, sizeof(body)));
+    TEST_ASSERT_NOT_NULL(strstr(body, "nothing to confirm"));
+    TEST_ASSERT_FALSE(g.job.running);
+    g.pending.set = true;
+    g.pending.reason = PCR_SANITY;
+    g.pending.kg = 1.5f;
+    g.pending.counts = 1000.0f;
+    TEST_ASSERT_EQUAL(400, prov_gate_submit(&g, PJK_CALIBRATE, 2.0f, true, &take, body, sizeof(body)));
+    TEST_ASSERT_TRUE(g.pending.set);
+    TEST_ASSERT_EQUAL(202, prov_gate_submit(&g, PJK_CALIBRATE, 1.50005f, true, &take, body, sizeof(body)));
+    TEST_ASSERT_TRUE(take.set);
+    TEST_ASSERT_EQUAL(PCR_SANITY, take.reason);
+    TEST_ASSERT_FALSE(g.pending.set);
+    prov_job_finish(&g.job, PJ_DONE, "ok");
+    TEST_ASSERT_EQUAL(400, prov_gate_submit(&g, PJK_CALIBRATE, 1.5f, true, &take, body, sizeof(body)));
+    g.pending.set = true;
+    g.pending.kg = 1.5f;
+    TEST_ASSERT_EQUAL(202, prov_gate_submit(&g, PJK_TARE, 0.0f, false, &take, body, sizeof(body)));
+    TEST_ASSERT_FALSE(g.pending.set);
+}
+
+TEST_CASE("test_csrf_header_helper", TAG)
+{
+    TEST_ASSERT_TRUE(prov_csrf_header_ok("1"));
+    TEST_ASSERT_FALSE(prov_csrf_header_ok("0"));
+    TEST_ASSERT_FALSE(prov_csrf_header_ok(""));
+    TEST_ASSERT_FALSE(prov_csrf_header_ok("11"));
+    TEST_ASSERT_FALSE(prov_csrf_header_ok(NULL));
+}
+
+typedef enum { VM_GOOD, VM_STUCK, VM_NO_SENSOR, VM_ZERO_STUCK } verify_mode_t;
 
 typedef struct {
     int locks;
     int unlocks;
     bool locked;
     int applies;
-    int installs;
+    int restores;
+    esp_err_t restore_result;
+    bool not_zeroed;
+    int zero_change_at;
     int tares;
     esp_err_t tare_result;
     esp_err_t apply_result;
@@ -134,6 +192,9 @@ static esp_err_t f_read(void *c, uint32_t timeout, double *raw)
     fake_t *f = c;
     TEST_ASSERT_TRUE_MESSAGE(f->locked, "read_raw outside the lock");
     f->reads++;
+    if (f->zero_change_at > 0 && f->reads == f->zero_change_at) {
+        f->zero += 7;
+    }
     if (f->fail_after >= 0 && f->reads > f->fail_after) {
         f->t += timeout;
         return ESP_ERR_TIMEOUT;
@@ -144,9 +205,11 @@ static esp_err_t f_read(void *c, uint32_t timeout, double *raw)
     return ESP_OK;
 }
 
-static int32_t f_zero(void *c)
+static bool f_zero_state(void *c, int32_t *z)
 {
-    return ((fake_t *)c)->zero;
+    fake_t *f = c;
+    *z = f->zero;
+    return !f->not_zeroed;
 }
 
 static uint32_t f_now(void *c)
@@ -154,9 +217,10 @@ static uint32_t f_now(void *c)
     return ((fake_t *)c)->t;
 }
 
-static const cal_t *f_cal(void *c)
+static esp_err_t f_cal_copy(void *c, cal_t *out)
 {
-    return &((fake_t *)c)->cal;
+    *out = ((fake_t *)c)->cal;
+    return ESP_OK;
 }
 
 static esp_err_t f_apply(void *c, const cal_t *n)
@@ -171,22 +235,27 @@ static esp_err_t f_apply(void *c, const cal_t *n)
     return ESP_OK;
 }
 
-static esp_err_t f_install(void *c, const cal_t *n)
+static esp_err_t f_apply_if_seq(void *c, const cal_t *n, uint32_t seq)
 {
     fake_t *f = c;
-    f->installs++;
-    f->cal = *n;
-    return ESP_OK;
+    if (f->cal.seq != seq) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return f_apply(c, n);
 }
 
-static bool f_restore(void *c, cal_t *out)
+static esp_err_t f_restore(void *c)
 {
     fake_t *f = c;
-    if (!f->have_prev) {
-        return false;
+    f->restores++;
+    if (f->restore_result != ESP_OK) {
+        return f->restore_result;
     }
-    *out = f->prev;
-    return true;
+    if (!f->have_prev) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    f->cal = f->prev;
+    return ESP_OK;
 }
 
 static esp_err_t f_tare(void *c)
@@ -205,6 +274,11 @@ static bool f_latest(void *c, scale_reading_t *r)
     r->status = ST_OK;
     r->null_weight = false;
     r->mean_net_counts = 0.0f;
+    if (f->vmode == VM_ZERO_STUCK) {
+        r->kg = f->vzero[0];
+        r->stable = true;
+        return true;
+    }
     if (f->vmode == VM_STUCK) {
         r->kg = f->vplaced[0];
         r->stable = true;
@@ -263,11 +337,11 @@ static prov_ops_t make_ops(fake_t *f)
         .ctx = f,
         .lock = f_lock,
         .read_raw = f_read,
-        .zero_raw = f_zero,
+        .zero_state = f_zero_state,
         .now_ms = f_now,
-        .cal_get = f_cal,
+        .cal_copy = f_cal_copy,
         .apply = f_apply,
-        .install = f_install,
+        .apply_if_seq = f_apply_if_seq,
         .restore_previous = f_restore,
         .tare = f_tare,
         .latest = f_latest,
@@ -317,7 +391,7 @@ TEST_CASE("test_calibrate_happy_path_applies_once_and_computes_quality", TAG)
     prov_outcome_t out;
     fake_init(&f);
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 0.5f, false, &out);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_DONE, out.state);
     TEST_ASSERT_EQUAL(1, f.applies);
     TEST_ASSERT_EQUAL(1, f.locks);
@@ -343,7 +417,7 @@ TEST_CASE("test_sanity_confirm_required_returns_needs_confirm_json", TAG)
     fake_init(&f);
     add_point(&f.cal, 1.0f, 210000.0f);
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 1.0f, false, &out);
+    prov_flow_calibrate(&ops, work(), 1.0f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_NEEDS_CONFIRM, out.state);
     TEST_ASSERT_EQUAL(0, f.applies);
     assert_lock_balanced(&f);
@@ -362,11 +436,14 @@ TEST_CASE("test_confirm_path_saves_after_needs_confirm", TAG)
     fake_init(&f);
     add_point(&f.cal, 1.0f, 210000.0f);
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 1.0f, false, &out);
+    prov_flow_calibrate(&ops, work(), 1.0f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_NEEDS_CONFIRM, out.state);
     TEST_ASSERT_EQUAL(0, f.applies);
+    TEST_ASSERT_TRUE(out.pending.set);
+    TEST_ASSERT_EQUAL(PCR_SANITY, out.pending.reason);
+    prov_pending_t pend = out.pending;
     f.t = 0;
-    prov_flow_calibrate(&ops, work(), 1.0f, true, &out);
+    prov_flow_calibrate(&ops, work(), 1.0f, &pend, &out);
     TEST_ASSERT_EQUAL(PJ_DONE, out.state);
     TEST_ASSERT_EQUAL(1, f.applies);
     TEST_ASSERT_EQUAL_UINT8(1, f.applied.npoints);
@@ -381,7 +458,7 @@ TEST_CASE("test_sensor_loss_during_session_saves_nothing", TAG)
     fake_init(&f);
     f.fail_after = 12;
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 0.5f, false, &out);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
     TEST_ASSERT_NOT_NULL(strstr(out.msg, "sensor not responding"));
     TEST_ASSERT_EQUAL(0, f.applies);
@@ -397,7 +474,7 @@ TEST_CASE("test_sensor_dead_from_start_saves_nothing", TAG)
     fake_init(&f);
     f.fail_after = 0;
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 0.5f, false, &out);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
     TEST_ASSERT_EQUAL(0, f.applies);
     assert_lock_balanced(&f);
@@ -410,7 +487,7 @@ TEST_CASE("test_creep_stream_fails_and_never_applies", TAG)
     fake_init(&f);
     f.ramp_per_read = 400.0;
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 0.5f, false, &out);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
     TEST_ASSERT_NOT_NULL(strstr(out.msg, "creeping"));
     TEST_ASSERT_EQUAL(0, f.applies);
@@ -427,7 +504,7 @@ TEST_CASE("test_noisy_stream_fails_and_never_applies", TAG)
     f.level = 40000.0;
     f.amp = 5000.0;
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 2.0f, true, &out);
+    prov_flow_calibrate(&ops, work(), 2.0f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
     TEST_ASSERT_NOT_NULL(strstr(out.msg, "too noisy"));
     TEST_ASSERT_EQUAL(0, f.applies);
@@ -441,7 +518,7 @@ TEST_CASE("test_small_weight_fails_and_never_applies", TAG)
     fake_init(&f);
     f.level = 100.0;
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 0.5f, false, &out);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
     TEST_ASSERT_NOT_NULL(strstr(out.msg, "too small"));
     TEST_ASSERT_EQUAL(0, f.applies);
@@ -455,7 +532,7 @@ TEST_CASE("test_apply_failure_installs_nothing_and_reports", TAG)
     fake_init(&f);
     f.apply_result = ESP_FAIL;
     prov_ops_t ops = make_ops(&f);
-    prov_flow_calibrate(&ops, work(), 0.5f, false, &out);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
     TEST_ASSERT_EQUAL(1, f.applies);
     TEST_ASSERT_FALSE(out.cal_changed);
@@ -472,7 +549,8 @@ TEST_CASE("test_calibrate_order_error_reports_fail", TAG)
     add_point(&f.cal, 1.0f, 100000.0f);
     prov_ops_t ops = make_ops(&f);
     f.level = 150000.0;
-    prov_flow_calibrate(&ops, work(), 0.5f, true, &out);
+    prov_pending_t pend = {.set = true, .reason = PCR_SANITY, .kg = 0.5f, .counts = 150000.0f};
+    prov_flow_calibrate(&ops, work(), 0.5f, &pend, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
     TEST_ASSERT_EQUAL(0, f.applies);
     assert_lock_balanced(&f);
@@ -498,7 +576,7 @@ TEST_CASE("test_tare_flow_maps_results", TAG)
     TEST_ASSERT_EQUAL(3, f.tares);
 }
 
-TEST_CASE("test_restore_installs_without_apply", TAG)
+TEST_CASE("test_restore_is_one_atomic_op_and_maps_errors", TAG)
 {
     fake_t f;
     prov_outcome_t out;
@@ -506,13 +584,18 @@ TEST_CASE("test_restore_installs_without_apply", TAG)
     prov_ops_t ops = make_ops(&f);
     prov_flow_restore(&ops, work(), &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
-    TEST_ASSERT_EQUAL(0, f.installs);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "no previous"));
+    f.restore_result = ESP_ERR_INVALID_STATE;
+    prov_flow_restore(&ops, work(), &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "storage error"));
+    f.restore_result = ESP_OK;
     f.have_prev = true;
     cal_init_default(&f.prev);
     add_point(&f.prev, 1.0f, 200000.0f);
     prov_flow_restore(&ops, work(), &out);
     TEST_ASSERT_EQUAL(PJ_DONE, out.state);
-    TEST_ASSERT_EQUAL(1, f.installs);
+    TEST_ASSERT_EQUAL(3, f.restores);
     TEST_ASSERT_EQUAL(0, f.applies);
     TEST_ASSERT_EQUAL_UINT8(1, f.cal.npoints);
     TEST_ASSERT_TRUE(out.cal_changed);
@@ -756,4 +839,244 @@ TEST_CASE("test_json_error_and_job_progress_bounds", TAG)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, j.progress);
     prov_job_set(&j, PJ_SETTLING, NAN, "x", false, 0);
     TEST_ASSERT_EQUAL_FLOAT(0.0f, j.progress);
+}
+
+TEST_CASE("test_calibrate_refuses_when_not_zeroed", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    f.not_zeroed = true;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "tare first"));
+    TEST_ASSERT_EQUAL(0, f.applies);
+    TEST_ASSERT_EQUAL(0, f.reads);
+    assert_lock_balanced(&f);
+    prov_flow_verify(&ops, 1.0f, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "tare first"));
+}
+
+TEST_CASE("test_zero_changed_during_session_fails", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    f.zero_change_at = 5;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "zero changed"));
+    TEST_ASSERT_EQUAL(0, f.applies);
+    assert_lock_balanced(&f);
+}
+
+static void make_outlier_cal(fake_t *f)
+{
+    add_point(&f->cal, 1.0f, 100000.0f);
+    add_point(&f->cal, 1.0f, 100000.0f);
+    add_point(&f->cal, 1.0f, 100000.0f);
+}
+
+TEST_CASE("test_outlier_needs_confirm_then_saves_once", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    make_outlier_cal(&f);
+    f.level = 100500.0;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 1.0f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_NEEDS_CONFIRM, out.state);
+    TEST_ASSERT_EQUAL(PCR_OUTLIER, out.pending.reason);
+    TEST_ASSERT_EQUAL(0, f.applies);
+    assert_lock_balanced(&f);
+    prov_pending_t pend = out.pending;
+    f.t = 0;
+    prov_flow_calibrate(&ops, work(), 1.0f, &pend, &out);
+    TEST_ASSERT_EQUAL(PJ_DONE, out.state);
+    TEST_ASSERT_EQUAL(1, f.applies);
+    TEST_ASSERT_EQUAL_UINT8(4, f.applied.points[0].ntests);
+}
+
+TEST_CASE("test_sanity_confirm_then_outlier_asks_again", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    make_outlier_cal(&f);
+    f.level = 130000.0;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 1.0f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_NEEDS_CONFIRM, out.state);
+    TEST_ASSERT_EQUAL(PCR_SANITY, out.pending.reason);
+    prov_pending_t pend = out.pending;
+    f.t = 0;
+    prov_flow_calibrate(&ops, work(), 1.0f, &pend, &out);
+    TEST_ASSERT_EQUAL(PJ_NEEDS_CONFIRM, out.state);
+    TEST_ASSERT_EQUAL(PCR_OUTLIER, out.pending.reason);
+    TEST_ASSERT_EQUAL(0, f.applies);
+    pend = out.pending;
+    f.t = 0;
+    prov_flow_calibrate(&ops, work(), 1.0f, &pend, &out);
+    TEST_ASSERT_EQUAL(PJ_DONE, out.state);
+    TEST_ASSERT_EQUAL(1, f.applies);
+    assert_lock_balanced(&f);
+}
+
+TEST_CASE("test_confirm_with_changed_reading_fails", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    add_point(&f.cal, 1.0f, 210000.0f);
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 1.0f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_NEEDS_CONFIRM, out.state);
+    prov_pending_t pend = out.pending;
+    f.t = 0;
+    f.level = 150000.0;
+    prov_flow_calibrate(&ops, work(), 1.0f, &pend, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "reading changed"));
+    TEST_ASSERT_EQUAL(0, f.applies);
+}
+
+TEST_CASE("test_full_table_reports_fail", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    for (int i = 0; i < CAL_MAX_POINTS; i++) {
+        add_point(&f.cal, 0.5f * (float)(i + 1), 100000.0f * (float)(i + 1));
+    }
+    f.level = 850000.0;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 4.25f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "full"));
+    TEST_ASSERT_EQUAL(0, f.applies);
+    assert_lock_balanced(&f);
+}
+
+TEST_CASE("test_negative_polarity_first_point_and_second_point", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    f.level = -100000.0;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
+    TEST_ASSERT_EQUAL_MESSAGE(PJ_DONE, out.state, out.msg);
+    TEST_ASSERT_EQUAL_UINT8(1, f.applied.polarity_neg);
+    TEST_ASSERT_FLOAT_WITHIN(60.0f, 100000.0f, f.applied.points[0].tests[0].counts);
+    f.level = -200000.0;
+    f.t = 0;
+    prov_flow_calibrate(&ops, work(), 1.0f, NULL, &out);
+    TEST_ASSERT_EQUAL_MESSAGE(PJ_DONE, out.state, out.msg);
+    TEST_ASSERT_EQUAL_UINT8(2, f.applied.npoints);
+    assert_lock_balanced(&f);
+}
+
+TEST_CASE("test_existing_cal_with_nan_learned_values", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    f.cal.noise_counts = NAN;
+    f.cal.settle_ms_p90 = NAN;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
+    TEST_ASSERT_EQUAL_MESSAGE(PJ_DONE, out.state, out.msg);
+    TEST_ASSERT_TRUE(isfinite(f.applied.noise_counts));
+    TEST_ASSERT_TRUE(isfinite(f.applied.settle_ms_p90));
+    uint8_t blob[CAL_BLOB_SIZE];
+    TEST_ASSERT_TRUE(cal_blob_encode(&f.applied, blob, sizeof(blob)) > 0);
+}
+
+TEST_CASE("test_apply_if_seq_mismatch_reports_changed", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    prov_ops_t ops = make_ops(&f);
+    ops.apply_if_seq = f_apply_if_seq;
+    f.cal.seq = 3;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, f_apply_if_seq(&f, &f.cal, 2));
+    prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_DONE, out.state);
+    TEST_ASSERT_EQUAL(1, f.applies);
+}
+
+TEST_CASE("test_verify_flow_names_zero_stuck_above_tolerance", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    for (int i = 0; i < PROV_VERIFY_CYCLES; i++) {
+        f.vzero[i] = 0.300f;
+    }
+    f.vmode = VM_ZERO_STUCK;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_verify(&ops, 1.0f, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "zero did not return"));
+}
+
+TEST_CASE("test_verify_flow_judges_accuracy", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    for (int i = 0; i < PROV_VERIFY_CYCLES; i++) {
+        f.vplaced[i] = 1.050f;
+    }
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_verify(&ops, 1.0f, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "accuracy off"));
+}
+
+TEST_CASE("test_json_cal_worst_case_fits_endpoint_buffer", TAG)
+{
+    cal_t c;
+    cal_init_default(&c);
+    c.imported_unverified = 1;
+    c.noise_counts = 9999999.0f;
+    for (int i = 0; i < CAL_MAX_POINTS; i++) {
+        cal_point_t *p = &c.points[i];
+        p->kg = 10.0f - 0.001f * (float)(CAL_MAX_POINTS - i);
+        p->ntests = CAL_TESTS_PER_POINT;
+        for (int j = 0; j < CAL_TESTS_PER_POINT; j++) {
+            p->tests[j].counts = 16000000.0f + (float)i;
+            p->tests[j].sd = 9999999.0f;
+            p->tests[j].n = 1;
+        }
+    }
+    c.npoints = CAL_MAX_POINTS;
+    cal_quality_t q;
+    memset(&q, 0, sizeof(q));
+    for (int i = 0; i < CAL_MAX_POINTS; i++) {
+        q.residual_g[i] = -99999.99f;
+        q.uncertainty_g[i] = 99999.99f;
+    }
+    q.grade = CAL_Q_FAIL;
+    char buf[PROV_CAL_JSON_MAX];
+    size_t n = prov_json_cal(buf, sizeof(buf), &c, &q, 0.0f, 9999999.0f);
+    TEST_ASSERT_TRUE(n > 0);
+    TEST_ASSERT_TRUE(n < PROV_CAL_JSON_MAX - 200);
+}
+
+TEST_CASE("test_json_weight_pending_kg_only_when_needs_confirm", TAG)
+{
+    char buf[480];
+    prov_weight_view_t v = {.have_reading = true, .status = ST_PAUSED, .null_weight = true, .state = PJ_NEEDS_CONFIRM, .msg = "x",
+                            .pending_valid = true, .pending_kg = 1.5f};
+    TEST_ASSERT_TRUE(prov_json_weight(buf, sizeof(buf), &v) > 0);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"pending_kg\":1.5000"));
+    v.state = PJ_DONE;
+    prov_json_weight(buf, sizeof(buf), &v);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"pending_kg\":null"));
 }

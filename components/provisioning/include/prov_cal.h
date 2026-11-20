@@ -46,6 +46,24 @@ void prov_job_finish(prov_job_t *j, prov_job_state_t st, const char *msg);
 const char *prov_job_state_name(prov_job_state_t st);
 const char *prov_sensor_status_name(sensor_status_t st);
 
+typedef enum { PCR_NONE, PCR_SANITY, PCR_OUTLIER } prov_pending_reason_t;
+
+/*
+ * The result a "Confirm and save" refers to. Set only when a calibrate ends in needs_confirm,
+ * consumed by the next job. A confirm is accepted only when set and the typed kg matches within
+ * PROV_PENDING_KG_TOL; the outlier check is overridden only when reason is PCR_OUTLIER.
+ */
+typedef struct {
+    bool set;
+    prov_pending_reason_t reason;
+    float kg;
+    float counts;
+} prov_pending_t;
+
+#define PROV_PENDING_KG_TOL 1e-4f
+#define PROV_PENDING_COUNTS_TOL 0.10f
+#define PROV_CAL_JSON_MAX 1536
+
 typedef struct {
     prov_job_state_t state;
     float progress;
@@ -57,19 +75,20 @@ typedef struct {
 /*
  * Hardware access for the flows. Every function pointer is required except report, which may be NULL. read_raw returns one raw sample. latest returns the newest
  * published reading. lock(true) must block until the calibration has exclusive use of the
- * sensor. apply saves and installs, install installs a calibration that is already stored,
- * restore_previous switches the stored pointer to the previous calibration and loads it.
+ * sensor. zero_state returns true only when the scale is zeroed and fills the zero reference.
+ * apply saves and installs, apply_if_seq does the same only while the live calibration still has
+ * expected_seq, restore_previous restores, installs and persists atomically.
  */
 typedef struct {
     void *ctx;
     void (*lock)(void *ctx, bool on);
     esp_err_t (*read_raw)(void *ctx, uint32_t timeout_ms, double *raw);
-    int32_t (*zero_raw)(void *ctx);
+    bool (*zero_state)(void *ctx, int32_t *zero_raw);
     uint32_t (*now_ms)(void *ctx);
-    const cal_t *(*cal_get)(void *ctx);
+    esp_err_t (*cal_copy)(void *ctx, cal_t *out);
     esp_err_t (*apply)(void *ctx, const cal_t *c);
-    esp_err_t (*install)(void *ctx, const cal_t *c);
-    bool (*restore_previous)(void *ctx, cal_t *out);
+    esp_err_t (*apply_if_seq)(void *ctx, const cal_t *c, uint32_t expected_seq);
+    esp_err_t (*restore_previous)(void *ctx);
     esp_err_t (*tare)(void *ctx);
     bool (*latest)(void *ctx, scale_reading_t *r);
     void (*delay_ms)(void *ctx, uint32_t ms);
@@ -85,6 +104,7 @@ typedef struct {
     prov_job_state_t state;
     char msg[PROV_MSG_MAX];
     bool cal_changed;
+    prov_pending_t pending;
     bool have_quality;
     cal_quality_t quality;
     float suggest_kg;
@@ -104,7 +124,7 @@ typedef struct {
  * Verify does not hold the lock: it follows the live readings through ops->latest, asks for
  * PROV_VERIFY_CYCLES remove and place cycles, and names a likely cause when it fails.
  */
-void prov_flow_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, bool confirm, prov_outcome_t *out);
+void prov_flow_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, const prov_pending_t *confirm, prov_outcome_t *out);
 void prov_flow_tare(const prov_ops_t *ops, prov_outcome_t *out);
 void prov_flow_verify(const prov_ops_t *ops, float kg, prov_outcome_t *out);
 void prov_flow_restore(const prov_ops_t *ops, prov_flow_work_t *w, prov_outcome_t *out);
@@ -122,6 +142,8 @@ typedef struct {
     const char *msg;
     bool live_valid;
     float live_kg;
+    bool pending_valid;
+    float pending_kg;
 } prov_weight_view_t;
 
 /*
@@ -143,9 +165,28 @@ float prov_cal_noise_g(const cal_t *c, float noise_counts_last);
  */
 bool prov_validate_request(prov_job_kind_t kind, const char *body, float *kg, bool *confirm, char *err, size_t err_cap);
 
-/* Starts a job on the gate and writes the reply body. Returns 202 when started, 409 when busy. */
-int prov_submit(prov_job_t *j, prov_job_kind_t kind, char *buf, size_t cap);
+typedef struct {
+    prov_job_t job;
+    prov_pending_t pending;
+    bool closed;
+} prov_gate_t;
+
+void prov_gate_init(prov_gate_t *g);
+
+/*
+ * Starts a job on the gate and writes the reply body. Returns 202 when started, 409 when a job is
+ * running, 503 when the gate is closed (restarting), 400 for a calibrate confirm with nothing
+ * (or a different kg) pending. take receives the pending result for a confirm and is cleared
+ * otherwise; any accepted job clears the gate's pending result.
+ */
+int prov_gate_submit(prov_gate_t *g, prov_job_kind_t kind, float kg, bool confirm, prov_pending_t *take, char *buf, size_t cap);
+
+/* Closes the gate for good and returns whether a job is running. */
+bool prov_gate_close(prov_gate_t *g);
+
+bool prov_csrf_header_ok(const char *value);
 
 /* Job worker (hardware side). */
 esp_err_t prov_cal_worker_start(void);
 bool prov_cal_worker_busy(void);
+bool prov_cal_worker_close(void);

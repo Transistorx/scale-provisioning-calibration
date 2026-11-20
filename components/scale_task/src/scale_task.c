@@ -404,7 +404,6 @@ bool scale_task_zero_state(int32_t *zero_raw)
     xSemaphoreGive(s_state_mutex);
     return zeroed;
 }
-}
 
 bool scale_task_latest(scale_reading_t *r, uint32_t *age_ms)
 {

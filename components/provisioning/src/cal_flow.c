@@ -113,15 +113,29 @@ static prov_job_state_t job_state_of(cal_session_state_t st)
     return st == CALS_MEASURING ? PJ_MEASURING : PJ_SETTLING;
 }
 
-static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, bool confirm, prov_outcome_t *out)
+#define MSG_NOT_ZEROED "fail: tare first, the scale is not zeroed"
+#define MSG_CAL_CHANGED "fail: calibration changed during the session, try again"
+
+static void set_pending(prov_outcome_t *out, prov_pending_reason_t reason, float kg, float counts)
 {
-    const cal_t *live = ops->cal_get(ops->ctx);
-    if (!live) {
+    out->pending.set = true;
+    out->pending.reason = reason;
+    out->pending.kg = kg;
+    out->pending.counts = counts;
+}
+
+static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, const prov_pending_t *confirm, prov_outcome_t *out)
+{
+    int32_t zero = 0;
+    if (!ops->zero_state(ops->ctx, &zero)) {
+        set_msg(out, PJ_FAIL, MSG_NOT_ZEROED);
+        return;
+    }
+    if (ops->cal_copy(ops->ctx, &w->cal) != ESP_OK) {
         set_msg(out, PJ_FAIL, "fail: calibration data not available");
         return;
     }
-    w->cal = *live;
-    int32_t zero = ops->zero_raw(ops->ctx);
+    uint32_t seq0 = w->cal.seq;
     report(ops, PJ_SETTLING, 0.0f, "reading the sensor", false, 0.0f);
 
     double raw = 0.0;
@@ -207,15 +221,34 @@ static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, 
     }
     float session_sd = test.sd;
     float net_mean = sign * test.counts;
+
+    int32_t zero_after = 0;
+    if (!ops->zero_state(ops->ctx, &zero_after) || zero_after != zero) {
+        set_msg(out, PJ_FAIL, "fail: the zero changed during the session, try again");
+        return;
+    }
+    bool conf_sanity = confirm && confirm->set;
+    bool conf_outlier = conf_sanity && confirm->reason == PCR_OUTLIER;
+    if (conf_sanity && fabsf(net_mean - confirm->counts) > PROV_PENDING_COUNTS_TOL * fabsf(confirm->counts)) {
+        set_msg(out, PJ_FAIL, "fail: reading changed, try again");
+        return;
+    }
+    if (ops->cal_copy(ops->ctx, &w->cal) != ESP_OK || w->cal.seq != seq0) {
+        set_msg(out, PJ_FAIL, MSG_CAL_CHANGED);
+        return;
+    }
+
     cal_sanity_t sn = cal_sanity(&w->cal, kg, net_mean);
-    if (sn.needs_confirm && !confirm) {
+    if (sn.needs_confirm && !conf_sanity) {
+        set_pending(out, PCR_SANITY, kg, net_mean);
         set_msg(out, PJ_NEEDS_CONFIRM, "needs confirmation: you typed %.3f kg but the scale reads %.3f kg with the current calibration", (double)kg,
                 (double)sn.predicted_kg);
         return;
     }
     test.counts = net_mean;
-    cal_result_t cr = cal_add_test(&w->cal, kg, test, confirm);
+    cal_result_t cr = cal_add_test(&w->cal, kg, test, conf_outlier);
     if (cr == CAL_NEEDS_CONFIRM_OUTLIER) {
+        set_pending(out, PCR_OUTLIER, kg, net_mean);
         set_msg(out, PJ_NEEDS_CONFIRM, "needs confirmation: this reading differs from earlier tests of %.3f kg, confirm only if the weight is right", (double)kg);
         return;
     }
@@ -235,25 +268,34 @@ static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, 
     w->cal.settle_ms_p90 = learned_settle(w->cal.settle_ms_p90, settle_ms);
     out->noise_counts_last = session_sd;
 
-    esp_err_t ae = ops->apply(ops->ctx, &w->cal);
+    esp_err_t ae = ops->apply_if_seq(ops->ctx, &w->cal, seq0);
+    if (ae == ESP_ERR_INVALID_STATE) {
+        set_msg(out, PJ_FAIL, MSG_CAL_CHANGED);
+        return;
+    }
     if (ae != ESP_OK) {
         set_msg(out, PJ_FAIL, "fail: could not save the calibration (%s), nothing was changed", esp_err_to_name(ae));
         return;
     }
-    const cal_t *now_cal = ops->cal_get(ops->ctx);
-    if (now_cal) {
-        w->cal = *now_cal;
+    cal_t fresh;
+    if (ops->cal_copy(ops->ctx, &fresh) == ESP_OK) {
+        w->cal = fresh;
     }
     finish_view(w, out);
     set_msg(out, PJ_DONE, "saved: %.3f kg measured as %.0f counts (sd %.1f, %u samples)", (double)kg, (double)test.counts, (double)session_sd,
             (unsigned)test.n);
 }
 
-void prov_flow_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, bool confirm, prov_outcome_t *out)
+void prov_flow_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, const prov_pending_t *confirm, prov_outcome_t *out)
 {
     out_init(out);
     if (!ops || !w || !isfinite(kg) || kg <= 0.0f) {
         set_msg(out, PJ_FAIL, "fail: invalid request");
+        return;
+    }
+    int32_t probe = 0;
+    if (!ops->zero_state(ops->ctx, &probe)) {
+        set_msg(out, PJ_FAIL, MSG_NOT_ZEROED);
         return;
     }
     ops->lock(ops->ctx, true);
@@ -283,13 +325,17 @@ void prov_flow_restore(const prov_ops_t *ops, prov_flow_work_t *w, prov_outcome_
 {
     out_init(out);
     report(ops, PJ_BUSY, 0.0f, "restoring the previous calibration", false, 0.0f);
-    if (!ops->restore_previous(ops->ctx, &w->cal)) {
+    esp_err_t e = ops->restore_previous(ops->ctx);
+    if (e == ESP_ERR_NOT_FOUND) {
         set_msg(out, PJ_FAIL, "fail: there is no previous calibration to restore");
         return;
     }
-    esp_err_t e = ops->install(ops->ctx, &w->cal);
     if (e != ESP_OK) {
-        set_msg(out, PJ_FAIL, "fail: restored in storage but not installed (%s), restart the scale to use it", esp_err_to_name(e));
+        set_msg(out, PJ_FAIL, "fail: storage error (%s), the calibration was not changed", esp_err_to_name(e));
+        return;
+    }
+    if (ops->cal_copy(ops->ctx, &w->cal) != ESP_OK) {
+        set_msg(out, PJ_DONE, "previous calibration restored, reload the table");
         return;
     }
     finish_view(w, out);
@@ -310,9 +356,9 @@ void prov_flow_reset(const prov_ops_t *ops, prov_flow_work_t *w, bool confirm, p
         set_msg(out, PJ_FAIL, "fail: could not save the reset (%s), nothing was changed", esp_err_to_name(e));
         return;
     }
-    const cal_t *now_cal = ops->cal_get(ops->ctx);
-    if (now_cal) {
-        w->cal = *now_cal;
+    cal_t fresh;
+    if (ops->cal_copy(ops->ctx, &fresh) == ESP_OK) {
+        w->cal = fresh;
     }
     finish_view(w, out);
     set_msg(out, PJ_DONE, "calibration reset to the factory default, tare and calibrate again");
@@ -320,18 +366,25 @@ void prov_flow_reset(const prov_ops_t *ops, prov_flow_work_t *w, bool confirm, p
 
 typedef enum { WAIT_OK, WAIT_TIMEOUT, WAIT_SENSOR } wait_result_t;
 
+typedef struct {
+    bool saw_stable;
+    float last_stable_kg;
+} wait_info_t;
+
 static void poll_delay(const prov_ops_t *ops)
 {
     ops->delay_ms(ops->ctx, VERIFY_POLL_MS);
 }
 
-static wait_result_t wait_hold(const prov_ops_t *ops, bool want_zero, float known_kg, float *kg_out)
+static wait_result_t wait_hold(const prov_ops_t *ops, bool want_zero, float known_kg, float *kg_out, wait_info_t *info)
 {
     uint32_t start = ops->now_ms(ops->ctx);
     uint32_t held_since = 0;
     bool holding = false;
     bool saw_reading = false;
     float last_kg = 0.0f;
+    info->saw_stable = false;
+    info->last_stable_kg = 0.0f;
     while ((uint32_t)(ops->now_ms(ops->ctx) - start) < VERIFY_STEP_TIMEOUT_MS) {
         scale_reading_t r;
         uint32_t now = ops->now_ms(ops->ctx);
@@ -341,6 +394,8 @@ static wait_result_t wait_hold(const prov_ops_t *ops, bool want_zero, float know
             saw_reading = true;
             bool ok = r.status == ST_OK && !r.null_weight && r.stable && isfinite(r.kg);
             if (ok) {
+                info->saw_stable = true;
+                info->last_stable_kg = r.kg;
                 cond = want_zero ? fabsf(r.kg) <= VERIFY_ZERO_WAIT_KG : r.kg >= VERIFY_PLACE_FRACTION * known_kg;
             }
             if (cond) {
@@ -365,24 +420,39 @@ static wait_result_t wait_hold(const prov_ops_t *ops, bool want_zero, float know
 void prov_flow_verify(const prov_ops_t *ops, float kg, prov_outcome_t *out)
 {
     out_init(out);
+    int32_t zero_probe = 0;
+    if (!ops->zero_state(ops->ctx, &zero_probe)) {
+        set_msg(out, PJ_FAIL, MSG_NOT_ZEROED);
+        return;
+    }
     float placed[PROV_VERIFY_CYCLES];
     float zero_g[PROV_VERIFY_CYCLES];
     for (int c = 0; c < PROV_VERIFY_CYCLES; c++) {
         char label[40];
+        wait_info_t info;
         float base = (float)c / PROV_VERIFY_CYCLES;
         snprintf(label, sizeof(label), "cycle %d of %d: remove the weight", c + 1, PROV_VERIFY_CYCLES);
         report(ops, PJ_REMOVE, base, label, false, 0.0f);
         float z = 0.0f;
-        wait_result_t w = wait_hold(ops, true, kg, &z);
-        if (w != WAIT_OK) {
-            set_msg(out, PJ_FAIL, "%s", w == WAIT_SENSOR ? "fail: sensor not responding" : "fail: timed out waiting for the weight to be removed");
+        wait_result_t w = wait_hold(ops, true, kg, &z, &info);
+        if (w == WAIT_SENSOR) {
+            set_msg(out, PJ_FAIL, "fail: sensor not responding");
+            return;
+        }
+        if (w == WAIT_TIMEOUT) {
+            if (info.saw_stable && info.last_stable_kg < VERIFY_PLACE_FRACTION * kg) {
+                set_msg(out, PJ_FAIL, "fail: zero did not return to 0 (stayed at %.0f g), likely zero creep: check nothing touches the bin",
+                        (double)(info.last_stable_kg * 1000.0f));
+            } else {
+                set_msg(out, PJ_FAIL, "fail: timed out waiting for the weight to be removed");
+            }
             return;
         }
         zero_g[c] = z * 1000.0f;
         snprintf(label, sizeof(label), "cycle %d of %d: place the weight", c + 1, PROV_VERIFY_CYCLES);
         report(ops, PJ_PLACE, base + 0.5f / PROV_VERIFY_CYCLES, label, false, 0.0f);
         float p = 0.0f;
-        w = wait_hold(ops, false, kg, &p);
+        w = wait_hold(ops, false, kg, &p, &info);
         if (w != WAIT_OK) {
             set_msg(out, PJ_FAIL, "%s", w == WAIT_SENSOR ? "fail: sensor not responding" : "fail: timed out waiting for the weight to be placed");
             return;
@@ -407,16 +477,18 @@ void prov_flow_verify(const prov_ops_t *ops, float kg, prov_outcome_t *out)
     float zero_mean_g = zsum / PROV_VERIFY_CYCLES;
     float mean_kg = sum / PROV_VERIFY_CYCLES;
     float err_g = (mean_kg - kg) * 1000.0f;
-    float spread_limit = kg * 1000.0f * VERIFY_SPREAD_FRACTION;
-    if (spread_limit < VERIFY_SPREAD_MIN_G) {
-        spread_limit = VERIFY_SPREAD_MIN_G;
+    float limit = kg * 1000.0f * VERIFY_SPREAD_FRACTION;
+    if (limit < VERIFY_SPREAD_MIN_G) {
+        limit = VERIFY_SPREAD_MIN_G;
     }
     if (zero_mean_g > VERIFY_ZERO_LIMIT_G) {
         set_msg(out, PJ_FAIL, "fail: the zero does not come back (%.1f g), likely zero creep: check nothing touches the bin and let the load cell rest",
                 (double)zero_mean_g);
-    } else if (spread_g > spread_limit) {
+    } else if (spread_g > limit) {
         set_msg(out, PJ_FAIL, "fail: placements differ by %.1f g, likely a mechanical bind or noise: check the bin sits flat and nothing rubs",
                 (double)spread_g);
+    } else if (fabsf(err_g) > limit) {
+        set_msg(out, PJ_FAIL, "fail: accuracy off by %.1f g: recalibrate", (double)err_g);
     } else {
         set_msg(out, PJ_DONE, "pass: spread %.1f g, mean zero return %.1f g, mean error %.1f g", (double)spread_g, (double)zero_mean_g, (double)err_g);
     }

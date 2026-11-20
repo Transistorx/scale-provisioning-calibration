@@ -7,7 +7,7 @@
 
 #define BODY_MAX 512
 #define WEIGHT_JSON_MAX 640
-#define CAL_JSON_MAX 1536
+#define CSRF_HEADER "X-Recy"
 #define ERR_MAX 160
 
 static const char *TAG = "prov_api";
@@ -32,10 +32,11 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *ms
 static esp_err_t h_weight(httpd_req_t *req)
 {
     prov_job_t job;
+    prov_pending_t pending;
     scale_reading_t r;
     memset(&r, 0, sizeof(r));
     bool have = scale_task_latest(&r, NULL);
-    prov_cal_worker_job(&job);
+    prov_cal_worker_job(&job, &pending);
     prov_weight_view_t v = {
         .have_reading = have,
         .status = r.status,
@@ -48,6 +49,8 @@ static esp_err_t h_weight(httpd_req_t *req)
         .msg = job.msg,
         .live_valid = job.running && job.live_valid,
         .live_kg = job.live_kg,
+        .pending_valid = pending.set,
+        .pending_kg = pending.kg,
     };
     char buf[WEIGHT_JSON_MAX];
     if (prov_json_weight(buf, sizeof(buf), &v) == 0) {
@@ -58,18 +61,38 @@ static esp_err_t h_weight(httpd_req_t *req)
 
 static esp_err_t h_cal(httpd_req_t *req)
 {
-    char buf[CAL_JSON_MAX];
-    if (prov_cal_worker_cal_json(buf, sizeof(buf)) == 0) {
+    char buf[PROV_CAL_JSON_MAX];
+    cal_t c;
+    cal_quality_t q;
+    if (scale_task_cal_copy(&c) != ESP_OK) {
         return send_error(req, "503 Service Unavailable", "calibration not available");
     }
+    cal_quality(&c, &q);
+    float suggest = c.npoints < CAL_MAX_POINTS ? cal_suggest_next_kg(&c) : 0.0f;
+    if (prov_json_cal(buf, sizeof(buf), &c, &q, suggest, prov_cal_worker_noise_counts_last()) == 0) {
+        return send_error(req, "500 Internal Server Error", "response too large");
+    }
     return send_json(req, "200 OK", buf);
+}
+
+bool prov_csrf_ok(httpd_req_t *req)
+{
+    char v[4];
+    size_t n = httpd_req_get_hdr_value_len(req, CSRF_HEADER);
+    if (n == 0 || n >= sizeof(v)) {
+        return false;
+    }
+    if (httpd_req_get_hdr_value_str(req, CSRF_HEADER, v, sizeof(v)) != ESP_OK) {
+        return false;
+    }
+    return prov_csrf_header_ok(v);
 }
 
 static esp_err_t post_job(httpd_req_t *req, prov_job_kind_t kind)
 {
     char body[BODY_MAX + 1];
     char err[ERR_MAX];
-    char reply[48];
+    char reply[64];
     float kg = 0.0f;
     bool confirm = false;
     size_t total = 0;
@@ -92,13 +115,18 @@ static esp_err_t post_job(httpd_req_t *req, prov_job_kind_t kind)
     if (!prov_validate_request(kind, body, &kg, &confirm, err, sizeof(err))) {
         return send_error(req, "400 Bad Request", err);
     }
-    if (!prov_cal_worker_submit(kind, kg, confirm)) {
-        prov_json_busy(reply, sizeof(reply));
-        return send_json(req, "409 Conflict", reply);
+    int code = prov_cal_worker_submit(kind, kg, confirm, reply, sizeof(reply));
+    if (code == 202) {
+        ESP_LOGI(TAG, "job %d started", (int)kind);
+        return send_json(req, "202 Accepted", reply);
     }
-    ESP_LOGI(TAG, "job %d started", (int)kind);
-    prov_json_started(reply, sizeof(reply));
-    return send_json(req, "202 Accepted", reply);
+    if (code == 400) {
+        return send_json(req, "400 Bad Request", reply);
+    }
+    if (code == 503) {
+        return send_json(req, "503 Service Unavailable", reply);
+    }
+    return send_json(req, "409 Conflict", reply);
 }
 
 static esp_err_t h_tare(httpd_req_t *req)

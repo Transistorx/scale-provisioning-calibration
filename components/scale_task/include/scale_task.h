@@ -62,7 +62,6 @@ const cal_t *scale_task_cal(void);
 esp_err_t scale_task_apply_cal(const cal_t *c);
 
 /*
-/*
  * Copies the live calibration under the state mutex (bounded wait). Returns
  * ESP_ERR_INVALID_STATE until the scale task has loaded its calibration, ESP_ERR_TIMEOUT when
  * the mutex is busy; *out is untouched on any error.

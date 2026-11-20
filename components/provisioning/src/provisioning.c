@@ -30,7 +30,8 @@
 #define SCAN_RAW_MAX 24
 #define REDIRECT_URL "http://" PROV_AP_IP "/"
 #define NS_NAME "recy"
-#define JOB_POSTPONE_MS 1000
+#define JOB_POSTPONE_MAX_MS 120000
+#define JOB_POLL_MS 250
 
 static const char *TAG = "prov";
 
@@ -239,6 +240,10 @@ static esp_err_t h_wifi(httpd_req_t *req)
     kv_t kv;
     int rc = 0;
 
+    if (!prov_csrf_ok(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Missing request header");
+        return ESP_FAIL;
+    }
     if (req->content_len > BODY_MAX) {
         httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "Request too large");
         return ESP_FAIL;
@@ -394,6 +399,19 @@ static void mark_timeout(void)
     kv_nvs_close(&kv);
 }
 
+static void drain_worker(void)
+{
+    bool running = prov_cal_worker_close();
+    TickType_t start = xTaskGetTickCount();
+    while (running && (xTaskGetTickCount() - start) < pdMS_TO_TICKS(JOB_POSTPONE_MAX_MS)) {
+        vTaskDelay(pdMS_TO_TICKS(JOB_POLL_MS));
+        running = prov_cal_worker_busy();
+    }
+    if (running) {
+        ESP_LOGW(TAG, "calibration job still running after %d s, restarting anyway", JOB_POSTPONE_MAX_MS / 1000);
+    }
+}
+
 static esp_err_t start_services(void)
 {
     if (xTaskCreate(dns_task, "prov_dns", 4096, NULL, 5, &s_dns_task) != pdPASS) {
@@ -487,9 +505,7 @@ esp_err_t provisioning_run(const char *ap_ssid, uint32_t timeout_ms)
     }
 
     EventBits_t bits = xEventGroupWaitBits(s_ev, SAVED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
-    while (!(bits & SAVED_BIT) && prov_cal_worker_busy()) {
-        bits = xEventGroupWaitBits(s_ev, SAVED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(JOB_POSTPONE_MS));
-    }
+    drain_worker();
     if (bits & SAVED_BIT) {
         ESP_LOGI(TAG, "saved, restarting");
         vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
