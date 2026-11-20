@@ -22,7 +22,7 @@
 #define SETTLE_DOWN 0.1f
 
 #define VERIFY_POLL_MS 100u
-#define VERIFY_HOLD_MS 2000u
+#define VERIFY_HOLD_MS PROV_VERIFY_HOLD_MS
 #define VERIFY_STEP_TIMEOUT_MS 60000u
 #define VERIFY_ZERO_WAIT_KG 0.100f
 #define VERIFY_ZERO_LIMIT_G 10.0f
@@ -72,7 +72,7 @@ static void finish_view(prov_flow_work_t *w, prov_outcome_t *out)
     out->suggest_kg = w->cal.npoints < CAL_MAX_POINTS ? cal_suggest_next_kg(&w->cal) : 0.0f;
 }
 
-static float learned_noise(float old, float sd)
+float prov_flow_learned_noise(float old, float sd)
 {
     if (!isfinite(sd) || sd < 0.5f) {
         return isfinite(old) ? old : 0.0f;
@@ -80,7 +80,9 @@ static float learned_noise(float old, float sd)
     if (!isfinite(old) || old <= 0.0f) {
         return sd;
     }
-    return NOISE_KEEP * old + (1.0f - NOISE_KEEP) * sd;
+    float n = NOISE_KEEP * old + (1.0f - NOISE_KEEP) * sd;
+    float cap = PROV_NOISE_MAX_GROWTH * old;
+    return n > cap ? cap : n;
 }
 
 static float learned_settle(float old, uint32_t settle_ms)
@@ -264,7 +266,7 @@ static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, 
         set_msg(out, PJ_FAIL, "fail: reading out of range for this weight, check the typed weight and the sensor");
         return;
     }
-    w->cal.noise_counts = learned_noise(w->cal.noise_counts, session_sd);
+    w->cal.noise_counts = prov_flow_learned_noise(w->cal.noise_counts, session_sd);
     w->cal.settle_ms_p90 = learned_settle(w->cal.settle_ms_p90, settle_ms);
     out->noise_counts_last = session_sd;
 
@@ -277,10 +279,7 @@ static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, 
         set_msg(out, PJ_FAIL, "fail: could not save the calibration (%s), nothing was changed", esp_err_to_name(ae));
         return;
     }
-    cal_t fresh;
-    if (ops->cal_copy(ops->ctx, &fresh) == ESP_OK) {
-        w->cal = fresh;
-    }
+    (void)ops->cal_copy(ops->ctx, &w->cal);
     finish_view(w, out);
     set_msg(out, PJ_DONE, "saved: %.3f kg measured as %.0f counts (sd %.1f, %u samples)", (double)kg, (double)test.counts, (double)session_sd,
             (unsigned)test.n);
@@ -356,10 +355,7 @@ void prov_flow_reset(const prov_ops_t *ops, prov_flow_work_t *w, bool confirm, p
         set_msg(out, PJ_FAIL, "fail: could not save the reset (%s), nothing was changed", esp_err_to_name(e));
         return;
     }
-    cal_t fresh;
-    if (ops->cal_copy(ops->ctx, &fresh) == ESP_OK) {
-        w->cal = fresh;
-    }
+    (void)ops->cal_copy(ops->ctx, &w->cal);
     finish_view(w, out);
     set_msg(out, PJ_DONE, "calibration reset to the factory default, tare and calibrate again");
 }
@@ -382,6 +378,8 @@ static wait_result_t wait_hold(const prov_ops_t *ops, bool want_zero, float know
     uint32_t held_since = 0;
     bool holding = false;
     bool saw_reading = false;
+    bool left = false;
+    uint32_t left_at = 0;
     float last_kg = 0.0f;
     info->saw_stable = false;
     info->last_stable_kg = 0.0f;
@@ -396,6 +394,16 @@ static wait_result_t wait_hold(const prov_ops_t *ops, bool want_zero, float know
             if (ok) {
                 info->saw_stable = true;
                 info->last_stable_kg = r.kg;
+                if (want_zero) {
+                    if (r.kg < VERIFY_PLACE_FRACTION * known_kg) {
+                        if (!left) {
+                            left = true;
+                            left_at = now;
+                        }
+                    } else {
+                        left = false;
+                    }
+                }
                 cond = want_zero ? fabsf(r.kg) <= VERIFY_ZERO_WAIT_KG : r.kg >= VERIFY_PLACE_FRACTION * known_kg;
             }
             if (cond) {
@@ -408,7 +416,8 @@ static wait_result_t wait_hold(const prov_ops_t *ops, bool want_zero, float know
         } else if (!cond) {
             holding = false;
         }
-        if (holding && (uint32_t)(now - held_since) >= VERIFY_HOLD_MS) {
+        bool settled = !want_zero || (left && (uint32_t)(now - left_at) >= PROV_VERIFY_ZERO_WAIT_MS);
+        if (holding && settled && (uint32_t)(now - held_since) >= VERIFY_HOLD_MS) {
             *kg_out = last_kg;
             return WAIT_OK;
         }

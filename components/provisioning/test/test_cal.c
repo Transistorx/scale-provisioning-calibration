@@ -7,7 +7,9 @@
 
 #define TAG "[provisioning]"
 #define CANARY 0xA5
-#define VERIFY_PERIOD_MS 9000u
+#define VERIFY_PERIOD_MS 15000u
+#define VERIFY_ZERO_END_MS 12000u
+#define VERIFY_PLACE_START_MS 12500u
 
 TEST_CASE("test_known_kg_accepts_dot_and_comma_decimal", TAG)
 {
@@ -150,7 +152,7 @@ TEST_CASE("test_every_job_kind_has_a_guarded_post_route", TAG)
     }
 }
 
-typedef enum { VM_GOOD, VM_STUCK, VM_NO_SENSOR, VM_ZERO_STUCK } verify_mode_t;
+typedef enum { VM_GOOD, VM_STUCK, VM_NO_SENSOR, VM_ZERO_STUCK, VM_CREEP_REZERO } verify_mode_t;
 
 typedef struct {
     int locks;
@@ -321,10 +323,20 @@ static bool f_latest(void *c, scale_reading_t *r)
     } else if (ph < 1500) {
         r->kg = 0.5f;
         r->stable = false;
-    } else if (ph < 5000) {
+    } else if (ph < VERIFY_ZERO_END_MS) {
         r->kg = f->vzero[cycle];
         r->stable = true;
-    } else if (ph < 5500) {
+        if (f->vmode == VM_CREEP_REZERO) {
+            if (ph >= 6500 && ph < 7000) {
+                r->kg = 0.0f;
+                r->stable = false;
+                r->status = ST_UNSTABLE;
+                r->null_weight = true;
+            } else if (ph >= 7000) {
+                r->kg = 0.001f;
+            }
+        }
+    } else if (ph < VERIFY_PLACE_START_MS) {
         r->kg = 0.5f;
         r->stable = false;
     } else {
@@ -392,6 +404,8 @@ static void fake_init(fake_t *f)
     }
 }
 
+static uint8_t s_blob[CAL_BLOB_SIZE];
+
 static prov_flow_work_t *work(void)
 {
     static prov_flow_work_t w;
@@ -424,8 +438,7 @@ TEST_CASE("test_calibrate_happy_path_applies_once_and_computes_quality", TAG)
     TEST_ASSERT_EQUAL_UINT8(1, f.applied.npoints);
     TEST_ASSERT_FLOAT_WITHIN(0.0005f, 0.5f, f.applied.points[0].kg);
     TEST_ASSERT_FLOAT_WITHIN(40.0f, 100000.0f, f.applied.points[0].tests[0].counts);
-    uint8_t blob[CAL_BLOB_SIZE];
-    TEST_ASSERT_TRUE(cal_blob_encode(&f.applied, blob, sizeof(blob)) > 0);
+    TEST_ASSERT_TRUE(cal_blob_encode(&f.applied, s_blob, sizeof(s_blob)) > 0);
     TEST_ASSERT_TRUE(out.cal_changed);
     TEST_ASSERT_TRUE(out.have_quality);
     TEST_ASSERT_TRUE(out.suggest_kg > 0.0f);
@@ -1017,8 +1030,7 @@ TEST_CASE("test_existing_cal_with_nan_learned_values", TAG)
     TEST_ASSERT_EQUAL_MESSAGE(PJ_DONE, out.state, out.msg);
     TEST_ASSERT_TRUE(isfinite(f.applied.noise_counts));
     TEST_ASSERT_TRUE(isfinite(f.applied.settle_ms_p90));
-    uint8_t blob[CAL_BLOB_SIZE];
-    TEST_ASSERT_TRUE(cal_blob_encode(&f.applied, blob, sizeof(blob)) > 0);
+    TEST_ASSERT_TRUE(cal_blob_encode(&f.applied, s_blob, sizeof(s_blob)) > 0);
 }
 
 TEST_CASE("test_calibration_changed_between_copies_fails_without_saving", TAG)
@@ -1137,4 +1149,71 @@ TEST_CASE("test_json_cal_source_field", TAG)
     add_point(&c, 1.0f, 200000.0f);
     TEST_ASSERT_TRUE(prov_json_cal(buf, sizeof(buf), &c, NULL, 1.0f, 30.0f) > 0);
     TEST_ASSERT_NOT_NULL(strstr(buf, "\"source\":\"calibrated\""));
+}
+
+TEST_CASE("test_verify_flow_waits_for_core_rezero_of_creep", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    f.vmode = VM_CREEP_REZERO;
+    for (int i = 0; i < PROV_VERIFY_CYCLES; i++) {
+        f.vzero[i] = 0.020f;
+    }
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_verify(&ops, 1.0f, &out);
+    TEST_ASSERT_EQUAL_MESSAGE(PJ_DONE, out.state, out.msg);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "pass"));
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "mean zero return 1.0 g"));
+}
+
+TEST_CASE("test_verify_flow_zero_wait_constant_matches_core_rezero_time", TAG)
+{
+    scale_cfg_t cfg;
+    scale_cfg_default(&cfg);
+    TEST_ASSERT_EQUAL_UINT32(cfg.zero_return_ms, PROV_VERIFY_ZERO_RETURN_MS);
+    TEST_ASSERT_EQUAL_UINT32(8000u, PROV_VERIFY_ZERO_WAIT_MS);
+    TEST_ASSERT_TRUE(PROV_VERIFY_ZERO_WAIT_MS >= cfg.zero_return_ms + PROV_VERIFY_HOLD_MS);
+}
+
+TEST_CASE("test_verify_flow_never_returning_zero_names_the_stuck_value", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    f.vmode = VM_ZERO_STUCK;
+    for (int i = 0; i < PROV_VERIFY_CYCLES; i++) {
+        f.vzero[i] = 0.150f;
+    }
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_verify(&ops, 1.0f, &out);
+    TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
+    TEST_ASSERT_NOT_NULL(strstr(out.msg, "zero did not return to 0 (stayed at 150 g)"));
+}
+
+TEST_CASE("test_learned_noise_growth_is_capped_per_session", TAG)
+{
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, prov_flow_learned_noise(0.0f, 30.0f));
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, prov_flow_learned_noise(NAN, 30.0f));
+    TEST_ASSERT_EQUAL_FLOAT(12.5f, prov_flow_learned_noise(10.0f, 100.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 10.6f, prov_flow_learned_noise(10.0f, 12.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 7.3f, prov_flow_learned_noise(10.0f, 1.0f));
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, prov_flow_learned_noise(10.0f, 0.2f));
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, prov_flow_learned_noise(10.0f, NAN));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, prov_flow_learned_noise(NAN, NAN));
+    float n = 10.0f;
+    for (int i = 0; i < 5; i++) {
+        float next = prov_flow_learned_noise(n, 1000.0f);
+        TEST_ASSERT_TRUE(next <= 1.25f * n + 1e-4f);
+        n = next;
+    }
+}
+
+TEST_CASE("test_close_retry_decision", TAG)
+{
+    TEST_ASSERT_TRUE(prov_close_should_retry(false, 0, PROV_JOB_POSTPONE_MAX_MS));
+    TEST_ASSERT_TRUE(prov_close_should_retry(false, PROV_JOB_POSTPONE_MAX_MS - 1, PROV_JOB_POSTPONE_MAX_MS));
+    TEST_ASSERT_FALSE(prov_close_should_retry(false, PROV_JOB_POSTPONE_MAX_MS, PROV_JOB_POSTPONE_MAX_MS));
+    TEST_ASSERT_FALSE(prov_close_should_retry(true, 0, PROV_JOB_POSTPONE_MAX_MS));
+    TEST_ASSERT_FALSE(prov_close_should_retry(true, 5000, PROV_JOB_POSTPONE_MAX_MS));
 }

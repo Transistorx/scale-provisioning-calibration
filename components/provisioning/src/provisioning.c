@@ -30,7 +30,7 @@
 #define SCAN_RAW_MAX 24
 #define REDIRECT_URL "http://" PROV_AP_IP "/"
 #define NS_NAME "recy"
-#define JOB_POSTPONE_MAX_MS 120000
+#define JOB_POSTPONE_MAX_MS PROV_JOB_POSTPONE_MAX_MS
 #define JOB_POLL_MS 250
 
 static const char *TAG = "prov";
@@ -287,16 +287,22 @@ static esp_err_t h_wifi(httpd_req_t *req)
     }
 
     kv = kv_nvs_open(NS_NAME);
+    rc = wifi_store_set_slot2(&kv, ssid, pass);
+    if (rc != 0) {
+        kv_nvs_close(&kv);
+        ESP_LOGE(TAG, "store write failed (%d)", rc);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Could not save settings");
+        result = ESP_FAIL;
+        goto done;
+    }
     if (key[0] != '\0') {
         rc = wifi_store_set_device_key(&kv, key);
     }
-    if (rc == 0) {
-        rc = wifi_store_set_slot2(&kv, ssid, pass);
-    }
     kv_nvs_close(&kv);
     if (rc != 0) {
-        ESP_LOGE(TAG, "store write failed (%d)", rc);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Could not save settings");
+        ESP_LOGE(TAG, "device key write failed (%d) after slot 2 was saved", rc);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "Wi-Fi network saved, but the device key could not be saved. The device is not restarting, try again");
         result = ESP_FAIL;
         goto done;
     }

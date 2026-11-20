@@ -371,6 +371,11 @@ bool prov_gate_close(prov_gate_t *g)
     return g->job.running;
 }
 
+bool prov_close_should_retry(bool owns_mutex, uint32_t elapsed_ms, uint32_t ceiling_ms)
+{
+    return !owns_mutex && elapsed_ms < ceiling_ms;
+}
+
 bool prov_csrf_header_ok(const char *value)
 {
     return value && strcmp(value, "1") == 0;

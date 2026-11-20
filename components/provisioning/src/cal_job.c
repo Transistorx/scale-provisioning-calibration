@@ -27,6 +27,7 @@ static SemaphoreHandle_t s_mutex;
 static SemaphoreHandle_t s_wake;
 static TaskHandle_t s_task;
 static prov_gate_t s_gate;
+static volatile bool s_closing;
 static request_t s_req;
 static float s_noise_counts_last;
 static float s_noise_g;
@@ -211,6 +212,10 @@ esp_err_t prov_cal_worker_start(void)
 
 int prov_cal_worker_submit(prov_job_kind_t kind, float kg, bool confirm, char *reply, size_t cap)
 {
+    if (s_closing) {
+        prov_json_error(reply, cap, "restarting");
+        return 503;
+    }
     if (!s_task || !take()) {
         prov_json_busy(reply, cap);
         return 409;
@@ -262,11 +267,18 @@ bool prov_cal_worker_close(void)
     if (!s_task) {
         return false;
     }
-    bool running = true;
-    if (take()) {
-        running = prov_gate_close(&s_gate);
-        give();
+    s_closing = true;
+    uint32_t start = (uint32_t)(esp_timer_get_time() / 1000);
+    bool owns = take();
+    while (prov_close_should_retry(owns, (uint32_t)(esp_timer_get_time() / 1000) - start, PROV_JOB_POSTPONE_MAX_MS)) {
+        owns = take();
     }
+    if (!owns) {
+        ESP_LOGE(TAG, "could not take the job mutex to close the gate, new jobs are refused");
+        return true;
+    }
+    bool running = prov_gate_close(&s_gate);
+    give();
     return running;
 }
 

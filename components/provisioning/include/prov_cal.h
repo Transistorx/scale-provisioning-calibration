@@ -9,6 +9,11 @@
 
 #define PROV_MSG_MAX 128
 #define PROV_VERIFY_CYCLES 3
+#define PROV_VERIFY_ZERO_RETURN_MS 5000u
+#define PROV_VERIFY_HOLD_MS 2000u
+#define PROV_VERIFY_ZERO_MARGIN_MS 1000u
+#define PROV_VERIFY_ZERO_WAIT_MS (PROV_VERIFY_ZERO_RETURN_MS + PROV_VERIFY_HOLD_MS + PROV_VERIFY_ZERO_MARGIN_MS)
+#define PROV_NOISE_MAX_GROWTH 1.25f
 
 typedef enum {
     PJ_IDLE,
@@ -123,7 +128,16 @@ typedef struct {
  *
  * Verify does not hold the lock: it follows the live readings through ops->latest, asks for
  * PROV_VERIFY_CYCLES remove and place cycles, and names a likely cause when it fails.
+ * After a remove step the zero is recorded only once PROV_VERIFY_ZERO_WAIT_MS (8000 ms) have passed
+ * since the first stable reading below half the known weight: the scale core re-zeroes a small
+ * creep after zero_return_ms (5000 ms, scale_cfg_default) of quiet readings, then the 2000 ms
+ * stable hold and 1000 ms margin follow. The step timeout (60 s) still bounds the wait.
+ *
+ * prov_flow_learned_noise is the learned noise update: the first value (old 0 or not finite) is
+ * sd, later values are 0.7 * old + 0.3 * sd, grow by at most PROV_NOISE_MAX_GROWTH times the old
+ * value per session and shrink without a limit.
  */
+float prov_flow_learned_noise(float old, float sd);
 void prov_flow_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, const prov_pending_t *confirm, prov_outcome_t *out);
 void prov_flow_tare(const prov_ops_t *ops, prov_outcome_t *out);
 void prov_flow_verify(const prov_ops_t *ops, float kg, prov_outcome_t *out);
@@ -183,6 +197,14 @@ int prov_gate_submit(prov_gate_t *g, prov_job_kind_t kind, float kg, bool confir
 
 /* Closes the gate for good and returns whether a job is running. */
 bool prov_gate_close(prov_gate_t *g);
+
+/*
+ * Worker close retry decision: retry taking the gate mutex while it is not owned and fewer than
+ * ceiling_ms have passed. A returned prov_cal_worker_close means the gate is closed (the mutex was
+ * owned) or, after the ceiling, that new submissions are refused through the closing flag.
+ */
+#define PROV_JOB_POSTPONE_MAX_MS 120000u
+bool prov_close_should_retry(bool owns_mutex, uint32_t elapsed_ms, uint32_t ceiling_ms);
 
 bool prov_csrf_header_ok(const char *value);
 
