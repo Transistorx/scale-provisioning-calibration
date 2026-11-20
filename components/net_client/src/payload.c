@@ -41,3 +41,8 @@ uint32_t net_next_interval_ms(int http_code, long retry_after_s)
     }
     return 5000u;
 }
+
+bool net_pause_wait_done(bool acked, uint32_t elapsed_ms)
+{
+    return acked || elapsed_ms >= NET_PAUSE_ACK_MS;
+}

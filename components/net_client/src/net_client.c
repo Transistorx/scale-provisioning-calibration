@@ -23,7 +23,6 @@
 #define NET_HTTP_TIMEOUT_MS 4000
 #define NET_ATTEMPT_MS 15000u
 #define NET_RESTART_MS 60000u
-#define NET_PAUSE_ACK_MS 6000u
 #define NET_STORE_NS "recy"
 
 #define BIT_ONLINE BIT0
@@ -66,6 +65,9 @@ static void wait_ms(uint32_t ms)
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
+    if (s_paused) {
+        return;
+    }
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *d = data;
         ESP_LOGW(TAG, "disconnected, reason=%d", d ? (int)d->reason : -1);
@@ -143,12 +145,19 @@ static bool attempt_slot(int slot)
     ESP_LOGI(TAG, "connecting, slot %d, ssid '%s'", slot, c.ssid);
     memset(&c, 0, sizeof(c));
 
+    if (s_paused) {
+        memset(&wc, 0, sizeof(wc));
+        return false;
+    }
     uint32_t start = now_ms();
     s_attempt_slot = slot;
     (void)esp_wifi_disconnect();
     wait_ms(200);
     xEventGroupClearBits(s_ev, BIT_ONLINE | BIT_FAIL);
-    esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    esp_err_t e = ESP_OK;
+    if (!s_paused) {
+        e = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    }
     memset(&wc, 0, sizeof(wc));
     if (e == ESP_OK && !s_paused) {
         e = esp_wifi_connect();
@@ -312,10 +321,7 @@ static void net_task(void *arg)
     for (;;) {
         if (s_paused) {
             http_close();
-            if (!s_pause_ack) {
-                (void)esp_wifi_disconnect();
-                s_pause_ack = true;
-            }
+            s_pause_ack = true;
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
@@ -334,11 +340,9 @@ static void net_task(void *arg)
                 ESP_LOGW(TAG, "restarting Wi-Fi connection");
                 (void)esp_wifi_disconnect();
                 (void)esp_wifi_stop();
-                wait_ms(500);
-                if (!s_paused) {
-                    (void)esp_wifi_start();
-                    (void)esp_wifi_set_ps(WIFI_PS_NONE);
-                }
+                vTaskDelay(pdMS_TO_TICKS(500));
+                (void)esp_wifi_start();
+                (void)esp_wifi_set_ps(WIFI_PS_NONE);
                 down_since = now_ms();
             }
             continue;
@@ -459,7 +463,7 @@ void net_client_set_posting(bool on)
 bool net_client_connected_slot(int *slot)
 {
     int s = s_connected_slot;
-    bool up = s_ev && (xEventGroupGetBits(s_ev) & BIT_ONLINE) && s > 0;
+    bool up = s_ev && !s_paused && (xEventGroupGetBits(s_ev) & BIT_ONLINE) && s > 0;
     if (up && slot) {
         *slot = s;
     }
@@ -468,23 +472,30 @@ bool net_client_connected_slot(int *slot)
 
 bool net_client_wait_connected(uint32_t timeout_ms)
 {
-    if (!s_ev) {
+    if (!s_ev || s_paused) {
         return false;
     }
     EventBits_t b = xEventGroupWaitBits(s_ev, BIT_ONLINE, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
-    return (b & BIT_ONLINE) != 0;
+    return (b & BIT_ONLINE) != 0 && !s_paused;
 }
 
-void net_client_pause_for_provisioning(void)
+bool net_client_pause_for_provisioning(void)
 {
     s_posting = false;
     s_paused = true;
     if (!s_started) {
-        return;
+        return false;
     }
-    (void)esp_wifi_disconnect();
     uint32_t start = now_ms();
-    while (!s_pause_ack && (now_ms() - start) < NET_PAUSE_ACK_MS) {
+    while (!net_pause_wait_done(s_pause_ack, now_ms() - start)) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+    bool acked = s_pause_ack;
+    (void)esp_wifi_disconnect();
+    s_connected_slot = 0;
+    xEventGroupClearBits(s_ev, BIT_ONLINE);
+    if (!acked) {
+        ESP_LOGW(TAG, "pause not acknowledged within %u ms", (unsigned)NET_PAUSE_ACK_MS);
+    }
+    return acked;
 }

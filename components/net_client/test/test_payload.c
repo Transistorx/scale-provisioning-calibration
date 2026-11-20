@@ -115,3 +115,18 @@ TEST_CASE("test_interval_5xx_and_negative_are_5s", TAG)
     TEST_ASSERT_EQUAL_UINT32(5000, net_next_interval_ms(404, 0));
     TEST_ASSERT_EQUAL_UINT32(5000, net_next_interval_ms(422, 0));
 }
+
+TEST_CASE("test_pause_ack_bound_is_15s", TAG)
+{
+    TEST_ASSERT_EQUAL_UINT32(15000u, NET_PAUSE_ACK_MS);
+}
+
+TEST_CASE("test_pause_wait_done_on_ack_or_bound", TAG)
+{
+    TEST_ASSERT_TRUE(net_pause_wait_done(true, 0));
+    TEST_ASSERT_TRUE(net_pause_wait_done(true, 20000u));
+    TEST_ASSERT_FALSE(net_pause_wait_done(false, 0));
+    TEST_ASSERT_FALSE(net_pause_wait_done(false, NET_PAUSE_ACK_MS - 1u));
+    TEST_ASSERT_TRUE(net_pause_wait_done(false, NET_PAUSE_ACK_MS));
+    TEST_ASSERT_TRUE(net_pause_wait_done(false, NET_PAUSE_ACK_MS + 1u));
+}
