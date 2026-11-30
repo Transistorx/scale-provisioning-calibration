@@ -5,8 +5,8 @@
 #include "scale_core.h"
 
 #define BUZZER_GPIO 19
-#define BUZZER_LIMIT_KG 8.0f
-#define BUZZER_RELEASE_KG 7.95f
+#define BUZZER_LIMIT_KG 5.0f
+#define BUZZER_RELEASE_KG 4.95f
 #define BUZZER_TASK_PRIORITY 4
 #define BUZZER_TASK_STACK 3072
 #define BUZZER_POLL_MS 50

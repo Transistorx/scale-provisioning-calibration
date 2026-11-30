@@ -41,6 +41,7 @@ static void reset_filters(scale_core_t *s)
     s->med_idx = 0;
     s->med_n = 0;
     s->last_win_kg = 0.0f;
+    s->db_valid = false;
     reset_window(s);
 }
 
@@ -194,9 +195,19 @@ scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, ui
         return s->last;
     }
 
-    float band = stable_band_kg(c);
-    bool quiet = s->win_n == SCALE_WINDOW_SIZE &&
-                 fabsf(cal_counts_to_kg(c, mx) - cal_counts_to_kg(c, mn)) <= band;
+    float rz_band = stable_band_kg(c); /* re-zero timer restarts on movement beyond this, never the wider deadband floor */
+    float band = rz_band;
+    if (band < SCALE_STABLE_RANGE_KG) {
+        band = SCALE_STABLE_RANGE_KG; /* +-20 g jitter is noise, not instability */
+    }
+    float tight = rz_band;
+    if (tight < SCALE_DEADBAND_KG) {
+        tight = SCALE_DEADBAND_KG;
+    }
+    float range_kg = fabsf(cal_counts_to_kg(c, mx) - cal_counts_to_kg(c, mn));
+    bool quiet = s->win_n == SCALE_WINDOW_SIZE && range_kg <= band;
+    /* the display hold needs the tighter band: a window still moving inside the wide stable range must not ratchet it */
+    bool hold_ok = quiet && range_kg <= tight;
     if (!quiet) {
         s->stable_timing = false;
         s->rz_timing = false;
@@ -223,7 +234,7 @@ scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, ui
 
     int32_t candidate = 0;
     if (live_stable && rezero_possible(s, c, kg, mean_counts, &candidate)) {
-        if (!s->rz_timing || fabsf(kg - s->rz_anchor_kg) > band) {
+        if (!s->rz_timing || fabsf(kg - s->rz_anchor_kg) > rz_band) {
             s->rz_timing = true;
             s->rz_since = now_ms;
             s->rz_anchor_kg = kg;
@@ -245,6 +256,14 @@ scale_reading_t scale_core_step(scale_core_t *s, const cal_t *c, int32_t raw, ui
     }
     if (kg < 0.0f) {
         status = ST_ZERO_ERROR;
+    }
+    /* reporting deadband only: tare, re-zero and calibration use mean_counts / raw data, never this value.
+     * It holds only while the reading is stable; while moving the value tracks the filtered weight. */
+    if (status == ST_OK && hold_ok && kg != 0.0f && s->db_valid && s->db_kg != 0.0f && fabsf(kg - s->db_kg) <= SCALE_DEADBAND_KG) {
+        kg = s->db_kg;
+    } else {
+        s->db_kg = kg;
+        s->db_valid = true;
     }
     s->last = make_reading_v(kg, status, mean_counts, true);
     return s->last;

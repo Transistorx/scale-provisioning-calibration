@@ -227,6 +227,20 @@ TEST_CASE("test_negative_creep_rezeroed_too", "[scale_core]")
     creep_case(100, -0.020f);
 }
 
+TEST_CASE("test_rezero_timer_restarts_on_small_added_item_inside_display_deadband", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 12, 1000);
+    load_stable(&r, 1.0f);
+    scale_reading_t o = feed_ms(&r, 0.020f, 3500);
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 0.020f, o.kg);
+    /* +15 g: beyond the old stable band, inside the 20 g display deadband; the 5 s re-zero timer must restart */
+    o = feed_ms(&r, 0.035f, 3500);
+    TEST_ASSERT_EQUAL(ZERO_RAW, scale_core_zero_raw(&r.s));
+    o = feed_ms(&r, 0.035f, 6000);
+    TEST_ASSERT_TRUE(scale_core_zero_raw(&r.s) != ZERO_RAW);
+}
+
 TEST_CASE("test_rezero_never_exceeds_50g_total", "[scale_core]")
 {
     rig_t r;
@@ -446,16 +460,18 @@ static scale_reading_t feed_alternating(rig_t *r, int n)
     return o;
 }
 
-TEST_CASE("test_learned_noise_tightens_stability_band", "[scale_core]")
+TEST_CASE("test_stability_band_is_never_tighter_than_the_deadband", "[scale_core]")
 {
     rig_t r;
     rig_init(&r, 12, 1000);
+    r.c.noise_counts = 30.0f;
     scale_reading_t o = feed_alternating(&r, 400);
     TEST_ASSERT_EQUAL(ST_OK, o.status);
-
-    rig_init(&r, 12, 1000);
-    r.c.noise_counts = 30.0f;
-    o = feed_alternating(&r, 400);
+    for (int i = 0; i < 400; i++) {
+        r.t += 12;
+        float kg = 0.5f + ((i & 1) ? 0.025f : -0.025f); /* 50 g peak to peak: beyond the +-20 g stable range */
+        o = scale_core_step(&r.s, &r.c, raw_for(kg), r.t);
+    }
     TEST_ASSERT_EQUAL(ST_UNSTABLE, o.status);
     r.noise = 0;
     o = feed_ms(&r, 0.5f, 2500);
@@ -562,4 +578,87 @@ TEST_CASE("test_unstable_reading_carries_computed_kg_with_null_weight", "[scale_
     TEST_ASSERT_EQUAL(ST_OK, o.status);
     TEST_ASSERT_FALSE(o.null_weight);
     TEST_ASSERT_TRUE(o.kg_valid);
+}
+
+TEST_CASE("test_deadband_holds_within_20g_and_updates_outside", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    r.noise = 20;
+    scale_reading_t o = feed_ms(&r, 1.0f, 4000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    float held = o.kg;
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, held);
+    o = feed_ms(&r, 1.015f, 3000);
+    TEST_ASSERT_EQUAL_FLOAT(held, o.kg);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    o = feed_ms(&r, 1.022f, 3000);
+    TEST_ASSERT_TRUE(o.kg > held + 0.019f);
+    TEST_ASSERT_FLOAT_WITHIN(0.004f, 1.022f, o.kg);
+    o = feed_ms(&r, 1.060f, 4000);
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 1.060f, o.kg);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+}
+
+TEST_CASE("test_deadband_does_not_flag_unstable_for_noise_inside_20g", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    r.noise = 1500;
+    TEST_ASSERT_TRUE(ms_until_ok(&r, 1.0f, 8000) != NEVER);
+    for (int i = 0; i < 300; i++) {
+        TEST_ASSERT_EQUAL(ST_OK, feed_n(&r, 1.0f, 1).status);
+    }
+}
+
+TEST_CASE("test_20g_jitter_reads_stable_at_10_and_80_sps", "[scale_core]")
+{
+    static const uint32_t periods[] = { 100, 12 };
+    for (int k = 0; k < 2; k++) {
+        rig_t r;
+        rig_init(&r, periods[k], 1000);
+        r.noise = (int)(0.020f * CPK); /* uniform +-20 g on every raw sample */
+        TEST_ASSERT_TRUE(ms_until_ok(&r, 1.0f, 8000) != NEVER);
+        for (int i = 0; i < 300; i++) {
+            scale_reading_t o = feed_n(&r, 1.0f, 1);
+            TEST_ASSERT_EQUAL(ST_OK, o.status);
+            TEST_ASSERT_FLOAT_WITHIN(0.020f, 1.0f, o.kg);
+        }
+    }
+}
+
+TEST_CASE("test_deadband_leaves_counts_and_tare_unfiltered", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    r.noise = 20;
+    scale_reading_t o = feed_ms(&r, 1.0f, 4000);
+    float held = o.kg;
+    o = feed_ms(&r, 1.015f, 3000);
+    TEST_ASSERT_EQUAL_FLOAT(held, o.kg);
+    TEST_ASSERT_FLOAT_WITHIN(60.0f, 1.015f * CPK, o.mean_net_counts);
+    const double tare_raw = ZERO_RAW + 3333.0;
+    TEST_ASSERT_EQUAL(ST_OK, scale_core_tare(&r.s, &r.c, tare_raw, 20.0, 0, false));
+    TEST_ASSERT_EQUAL_INT32(ZERO_RAW + 3333, scale_core_zero_raw(&r.s));
+    scale_reading_t z = o;
+    for (int i = 0; i < 12; i++) {
+        r.t += r.period;
+        z = scale_core_step(&r.s, &r.c, ZERO_RAW + 3333, r.t);
+    }
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, z.kg);
+}
+
+TEST_CASE("test_deadband_reports_exact_zero_when_small_load_removed", "[scale_core]")
+{
+    rig_t r;
+    rig_init(&r, 100, 1000);
+    r.noise = 20;
+    scale_reading_t o = feed_ms(&r, 0.015f, 5000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_FLOAT_WITHIN(0.004f, 0.015f, o.kg);
+    o = feed_ms(&r, 0.0f, 5000);
+    TEST_ASSERT_EQUAL(ST_OK, o.status);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, o.kg);
+    o = feed_ms(&r, 0.004f, 3000);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, o.kg);
 }

@@ -523,7 +523,7 @@ TEST_CASE("test_creep_stream_fails_and_never_applies", TAG)
     fake_t f;
     prov_outcome_t out;
     fake_init(&f);
-    f.ramp_per_read = 400.0;
+    f.ramp_per_read = 1200.0;
     prov_ops_t ops = make_ops(&f);
     prov_flow_calibrate(&ops, work(), 0.5f, NULL, &out);
     TEST_ASSERT_EQUAL(PJ_FAIL, out.state);
@@ -547,6 +547,27 @@ TEST_CASE("test_noisy_stream_fails_and_never_applies", TAG)
     TEST_ASSERT_NOT_NULL(strstr(out.msg, "too noisy"));
     TEST_ASSERT_EQUAL(0, f.applies);
     assert_lock_balanced(&f);
+}
+
+TEST_CASE("test_target_se_and_factor_come_from_typed_mass_not_stored_factor", TAG)
+{
+    fake_t f;
+    prov_outcome_t out;
+    fake_init(&f);
+    /* stored default factor says 109300 counts are 10 kg, the typed 1 kg says otherwise: the old stored-factor
+     * target would be about 22 counts and need ~17 s of samples, the typed-mass target is about 218 */
+    f.cal.default_factor = 10.0f / 109300.0f;
+    f.level = 109300.0;
+    f.amp = 700.0;
+    prov_ops_t ops = make_ops(&f);
+    prov_flow_calibrate(&ops, work(), 1.0f, NULL, &out);
+    TEST_ASSERT_EQUAL(PJ_DONE, out.state);
+    TEST_ASSERT_EQUAL(1, f.applies);
+    const cal_test_t *t = &f.applied.points[0].tests[0];
+    TEST_ASSERT_TRUE(t->n < 150);
+    TEST_ASSERT_TRUE(t->sd / sqrtf((float)t->n) <= 218.0f);
+    TEST_ASSERT_FLOAT_WITHIN(500.0f, 109300.0f, t->counts);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, cal_counts_to_kg(&f.applied, t->counts));
 }
 
 TEST_CASE("test_small_weight_fails_and_never_applies", TAG)

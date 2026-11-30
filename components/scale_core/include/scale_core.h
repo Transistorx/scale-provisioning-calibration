@@ -5,6 +5,10 @@
 
 #define SCALE_MEDIAN_SIZE 5
 #define SCALE_WINDOW_SIZE 10
+/* reported kg holds its last value while the filtered weight stays within this; also the minimum quiet band */
+#define SCALE_DEADBAND_KG 0.020f
+/* peak-to-peak movement of the filtered window still called stable: +-20 g of load cell jitter (user decision 2026-11-22) */
+#define SCALE_STABLE_RANGE_KG 0.040f
 
 typedef enum {
     ST_OK,
@@ -47,6 +51,8 @@ typedef struct scale_core {
     uint8_t win_idx;
     uint8_t win_n;
     float last_win_kg;
+    float db_kg;
+    bool db_valid;
     bool stable_timing;
     uint32_t stable_since;
     bool rz_timing;

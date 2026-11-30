@@ -6,8 +6,10 @@
 #include "prov_cal.h"
 
 #define DEFAULT_NOISE_COUNTS 50.0f
-#define TARGET_SE_G 2.0f
+/* a tenth of the 50 g tolerance: with the 128 sample buffer a 2 g target is unreachable once the jitter is about 25 g sigma */
+#define TARGET_SE_G (CALS_TOLERANCE_G / 10.0f)
 #define TARGET_SE_NOISE_FRACTION 0.1f
+#define TARGET_SE_NET_FRACTION 0.01f
 #define MIN_TARGET_SE_COUNTS 1.0f
 #define SETTLE_TIMEOUT_MS 30000u
 #define MEASURE_TIMEOUT_MS 20000u
@@ -155,12 +157,13 @@ static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, 
     float noise = (isfinite(w->cal.noise_counts) && w->cal.noise_counts > 0.0f) ? w->cal.noise_counts : DEFAULT_NOISE_COUNTS;
     float per_count = w->cal.default_factor;
     if (fabs(net0) >= MIN_NET_COUNTS) {
-        float k = fabsf(cal_counts_to_kg(&w->cal, (float)net0));
-        if (isfinite(k) && k > 0.0f) {
-            per_count = k / (float)fabs(net0);
-        }
+        /* the known mass gives counts per kg directly, the stored factor may be wrong or the default */
+        per_count = kg / (float)fabs(net0);
     }
     float target = per_count > 0.0f ? (TARGET_SE_G / 1000.0f) / per_count : 0.0f;
+    if (fabs(net0) >= MIN_NET_COUNTS && target > TARGET_SE_NET_FRACTION * (float)fabs(net0)) {
+        target = TARGET_SE_NET_FRACTION * (float)fabs(net0);
+    }
     if (!isfinite(target) || target < TARGET_SE_NOISE_FRACTION * noise) {
         target = TARGET_SE_NOISE_FRACTION * noise;
     }
@@ -174,6 +177,8 @@ static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, 
         .target_se_counts = target,
         .min_net_counts = MIN_NET_COUNTS,
         .sensor_gap_ms = SENSOR_GAP_MS,
+        .known_mass_g = kg * 1000.0f,
+        .tolerance_g = CALS_TOLERANCE_G,
     };
 
     uint32_t t0 = ops->now_ms(ops->ctx);
@@ -266,7 +271,10 @@ static void run_calibrate(const prov_ops_t *ops, prov_flow_work_t *w, float kg, 
         set_msg(out, PJ_FAIL, "fail: reading out of range for this weight, check the typed weight and the sensor");
         return;
     }
-    w->cal.noise_counts = prov_flow_learned_noise(w->cal.noise_counts, session_sd);
+    /* a session that had to restart its measurement saw creep: its sd is not noise, keep the learned noise */
+    if (cal_session_was_steady(&w->sess)) {
+        w->cal.noise_counts = prov_flow_learned_noise(w->cal.noise_counts, session_sd);
+    }
     w->cal.settle_ms_p90 = learned_settle(w->cal.settle_ms_p90, settle_ms);
     out->noise_counts_last = session_sd;
 
